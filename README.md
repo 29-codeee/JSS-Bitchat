@@ -1,3 +1,5 @@
+# jsschat
+A decentralised, offline Bluetooth Low Energy mesh messaging application for JSSATE Bengaluru, featuring multi-hop communication, encrypted private messaging, group chatrooms, file sharing and role-based departmental broadcasts.
 # CampusCall
 
 A Bluetooth-based campus communication application designed to help students communicate when regular campus network connectivity is poor or unavailable.
