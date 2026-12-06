@@ -96,7 +96,11 @@ This is conceptual pseudocode. Adapt byte-array equality and immutable packet de
 - A failed send to one peer must not stop forwarding to other peers.
 - For unicast, other relays may not know whether the destination is reachable. Use ACK/retry policy rather than assuming delivery.
 - If the destination is unknown, flooding is still allowed while TTL remains.
-- Broadcast semantics must be separately defined.
+- Broadcast is the reserved all-zero destination. It is delivered once per
+  receiver, relayed once per packet ID, never ACKed, and never retried
+  end-to-end. See `docs/ble-protocol.md` section 10.
+- Queue drain is asynchronous per peer. A rejected link send is requeued with
+  bounded backoff and must not block forwarding to other peers.
 
 ## 5. Duplicate cache
 

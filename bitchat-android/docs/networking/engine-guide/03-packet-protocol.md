@@ -100,13 +100,19 @@ A relay must preserve message/source/destination identifiers. If forwarding muta
 
 ## 7. Broadcast
 
-If broadcast is required, reserve a destination ID value and define:
-- Whether the origin receives its own broadcast.
-- Whether relays forward once per packet ID.
-- Whether broadcast ACKs are disabled or aggregated.
-- How broadcast loop prevention works.
+Broadcast is reserved explicitly in v1: the all-zero destination
+`00000000000000000000000000000000` means every node in the mesh.
 
-Do not accidentally treat an all-zero destination as broadcast unless that value is explicitly reserved in the protocol spec.
+- The origin does **not** receive or deliver its own broadcast.
+- Relays forward each broadcast packet at most once per packet ID (duplicate
+  cache), decrement TTL, and never forward back to the ingress peer.
+- Broadcast ACKs are disabled. An ACK whose destination is the broadcast value
+  is malformed and is rejected.
+- The origin does not track broadcasts for end-to-end retry.
+- Nodes deliver a broadcast DATA/CONTROL packet once, on first receipt.
+
+Never infer broadcast from an invalid unicast address. Identity generation must
+also reject the reserved all-zero value.
 
 ## 8. Codec tests
 

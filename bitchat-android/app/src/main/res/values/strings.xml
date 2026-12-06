@@ -1,4 +1,17 @@
 <resources>
     <string name="app_name">JSS BitChat</string>
+
+    <string name="mesh_notification_channel_name">Mesh session</string>
+    <string name="mesh_notification_channel_description">Keeps the BitChat mesh running while the app is in the background</string>
+    <string name="mesh_notification_title">JSS BitChat mesh</string>
+    <string name="mesh_notification_starting">Starting BLE mesh</string>
+    <string name="mesh_notification_failed">Mesh stopped after an error</string>
+    <string name="mesh_notification_stopped">Mesh stopped</string>
+    <string name="mesh_notification_stop">Stop</string>
+
+    <plurals name="mesh_notification_running">
+        <item quantity="one">Mesh running - %1$d ready peer</item>
+        <item quantity="other">Mesh running - %1$d ready peers</item>
+    </plurals>
 </resources>
 
