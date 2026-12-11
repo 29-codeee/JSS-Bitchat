@@ -5,15 +5,22 @@ import com.jss.bitchat.core.bluetooth.BleMeshEngine
 import com.jss.bitchat.core.bluetooth.BlePermissions
 import com.jss.bitchat.core.identity.FixedLocalPeerIdentity
 import com.jss.bitchat.core.identity.LocalIdentityStore
+import com.jss.bitchat.core.mesh.ByteArrayKey
+import com.jss.bitchat.core.mesh.LinkEvent
+import com.jss.bitchat.core.mesh.MeshEvent
 import com.jss.bitchat.core.mesh.PeerId
+import com.jss.bitchat.core.protocol.ProtocolLimits
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -40,7 +47,8 @@ sealed interface MeshSessionState {
 }
 
 /**
- * Owns the single [BleMeshEngine] instance for the application.
+ * Owns the single [BleMeshEngine] instance for the application and bridges its
+ * router/link streams and send operations to the repository layer.
  *
  * [start] is idempotent and refuses to start BLE until every required runtime
  * permission is granted. [stop] is idempotent and safe to call from service
@@ -57,8 +65,39 @@ class MeshSessionController @Inject constructor(
     private val _state = MutableStateFlow<MeshSessionState>(MeshSessionState.Stopped)
     val state: StateFlow<MeshSessionState> = _state.asStateFlow()
 
+    private val _meshEvents = MutableSharedFlow<MeshEvent>(extraBufferCapacity = 256)
+    val meshEvents: SharedFlow<MeshEvent> = _meshEvents.asSharedFlow()
+
+    private val _linkEvents = MutableSharedFlow<LinkEvent>(extraBufferCapacity = 128)
+    val linkEvents: SharedFlow<LinkEvent> = _linkEvents.asSharedFlow()
+
+    @Volatile
     private var engine: BleMeshEngine? = null
     private var linkJob: Job? = null
+    private var routerEventJob: Job? = null
+
+    suspend fun getOrCreateLocalPeerId(): PeerId = identityStore.getOrCreate()
+
+    fun readyPeers(): Set<PeerId> = engine?.readyPeers().orEmpty()
+
+    fun isRunning(): Boolean = _state.value is MeshSessionState.Running
+
+    suspend fun sendMessage(
+        destination: PeerId,
+        payload: ByteArray,
+        ttl: Int = ProtocolLimits.INITIAL_TTL
+    ): ByteArrayKey? {
+        val current = engine ?: return null
+        return current.sendMessage(destination, payload, ttl)
+    }
+
+    suspend fun sendBroadcast(
+        payload: ByteArray,
+        ttl: Int = ProtocolLimits.INITIAL_TTL
+    ): ByteArrayKey? {
+        val current = engine ?: return null
+        return current.sendBroadcast(payload, ttl)
+    }
 
     suspend fun start(): Boolean = mutex.withLock {
         if (engine != null) {
@@ -110,7 +149,8 @@ class MeshSessionController @Inject constructor(
                 engine = newEngine
                 _state.value = MeshSessionState.Running(peerId, newEngine.readyPeers())
                 linkJob = scope.launch {
-                    newEngine.connectionManager.linkEvents.collect {
+                    newEngine.connectionManager.linkEvents.collect { event ->
+                        _linkEvents.emit(event)
                         val current = engine ?: return@collect
                         val currentState = _state.value
                         if (currentState is MeshSessionState.Running) {
@@ -118,6 +158,11 @@ class MeshSessionController @Inject constructor(
                                 readyPeers = current.readyPeers()
                             )
                         }
+                    }
+                }
+                routerEventJob = scope.launch {
+                    newEngine.router.events.collect { event ->
+                        _meshEvents.emit(event)
                     }
                 }
                 true
@@ -137,6 +182,8 @@ class MeshSessionController @Inject constructor(
     private fun stopLocked() {
         linkJob?.cancel()
         linkJob = null
+        routerEventJob?.cancel()
+        routerEventJob = null
         engine?.stop()
         engine = null
         _state.value = MeshSessionState.Stopped

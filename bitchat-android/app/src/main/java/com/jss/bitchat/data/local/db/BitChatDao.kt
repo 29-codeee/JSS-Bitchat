@@ -1,0 +1,190 @@
+package com.jss.bitchat.data.local.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface BitChatDao {
+
+    // -------------------------------------------------------------------------
+    // Users / Mesh Peers
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT COUNT(*) FROM users")
+    suspend fun countUsers(): Int
+
+    @Query("SELECT * FROM users WHERE isSelf = 1 LIMIT 1")
+    fun observeSelfUser(): Flow<PeerEntity?>
+
+    @Query("SELECT * FROM users WHERE isSelf = 1 LIMIT 1")
+    suspend fun getSelfUser(): PeerEntity?
+
+    @Query("SELECT * FROM users WHERE isSelf = 0 ORDER BY isBleConnected DESC, isNearby DESC, signalBars DESC, fullName ASC")
+    fun observePeers(): Flow<List<PeerEntity>>
+
+    @Query("SELECT * FROM users WHERE id = :id LIMIT 1")
+    suspend fun getPeerById(id: String): PeerEntity?
+
+    @Query("SELECT * FROM users WHERE peerHexId = :peerHexId LIMIT 1")
+    suspend fun getPeerByHexId(peerHexId: String): PeerEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPeer(peer: PeerEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPeers(peers: List<PeerEntity>)
+
+    @Query(
+        """
+        UPDATE users
+        SET isBleConnected = :connected,
+            isNearby = :nearby,
+            statusLabel = :statusLabel,
+            signalBars = :signalBars,
+            lastSeenAt = :lastSeenAt
+        WHERE peerHexId = :peerHexId
+        """
+    )
+    suspend fun updatePeerConnectivity(
+        peerHexId: String,
+        connected: Boolean,
+        nearby: Boolean,
+        statusLabel: String,
+        signalBars: Int,
+        lastSeenAt: Long
+    )
+
+    @Query("UPDATE users SET isBleConnected = 0 WHERE isSelf = 0")
+    suspend fun clearAllBleConnectedFlags()
+
+    // -------------------------------------------------------------------------
+    // Conversations
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT * FROM conversations ORDER BY lastActivityAt DESC, id ASC")
+    fun observeConversations(): Flow<List<ConversationEntity>>
+
+    @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
+    suspend fun getConversationById(id: String): ConversationEntity?
+
+    @Query("SELECT * FROM conversations WHERE peerHexId = :peerHexId LIMIT 1")
+    suspend fun getConversationByPeerHexId(peerHexId: String): ConversationEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertConversation(conversation: ConversationEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertConversations(conversations: List<ConversationEntity>)
+
+    @Query("UPDATE conversations SET unread = 0 WHERE id = :conversationId")
+    suspend fun markConversationRead(conversationId: String)
+
+    @Query(
+        """
+        UPDATE conversations
+        SET lastMessagePreview = :preview,
+            displayTime = :displayTime,
+            lastActivityAt = :lastActivityAt,
+            unread = :unread
+        WHERE id = :conversationId
+        """
+    )
+    suspend fun updateConversationPreview(
+        conversationId: String,
+        preview: String,
+        displayTime: String,
+        lastActivityAt: Long,
+        unread: Boolean
+    )
+
+    // -------------------------------------------------------------------------
+    // Messages
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
+    fun observeMessages(conversationId: String): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE packetId = :packetId LIMIT 1")
+    suspend fun getMessageByPacketId(packetId: String): MessageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMessage(message: MessageEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMessages(messages: List<MessageEntity>)
+
+    @Query("UPDATE messages SET deliveryStatus = :status WHERE packetId = :packetId")
+    suspend fun updateMessageDeliveryStatus(packetId: String, status: String)
+
+    // -------------------------------------------------------------------------
+    // Announcements
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT * FROM announcements ORDER BY featured DESC, createdAt DESC, id DESC")
+    fun observeAnnouncements(): Flow<List<AnnouncementEntity>>
+
+    @Query("SELECT * FROM announcements WHERE remoteId = :remoteId LIMIT 1")
+    suspend fun getAnnouncementByRemoteId(remoteId: String): AnnouncementEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAnnouncement(announcement: AnnouncementEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAnnouncements(announcements: List<AnnouncementEntity>)
+
+    // -------------------------------------------------------------------------
+    // Shared Study Notes
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT * FROM shared_notes ORDER BY createdAt DESC, id DESC")
+    fun observeNotes(): Flow<List<SharedNoteEntity>>
+
+    @Query("SELECT * FROM shared_notes WHERE remoteId = :remoteId LIMIT 1")
+    suspend fun getNoteByRemoteId(remoteId: String): SharedNoteEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNote(note: SharedNoteEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNotes(notes: List<SharedNoteEntity>)
+
+    // -------------------------------------------------------------------------
+    // File Transfers
+    // -------------------------------------------------------------------------
+
+    @Query("SELECT * FROM file_transfers ORDER BY createdAt DESC, id DESC")
+    fun observeTransfers(): Flow<List<FileTransferEntity>>
+
+    @Query("SELECT * FROM file_transfers WHERE id = :id LIMIT 1")
+    suspend fun getTransferById(id: String): FileTransferEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTransfer(transfer: FileTransferEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertTransfers(transfers: List<FileTransferEntity>)
+
+    @Query(
+        """
+        UPDATE file_transfers
+        SET status = :status,
+            progress = :progress,
+            displayTime = :displayTime,
+            localFilePath = COALESCE(:localFilePath, localFilePath)
+        WHERE id = :transferId
+        """
+    )
+    suspend fun updateTransferStatus(
+        transferId: String,
+        status: String,
+        progress: Int,
+        displayTime: String,
+        localFilePath: String? = null
+    )
+
+    @Query("DELETE FROM file_transfers WHERE status NOT IN ('waiting', 'sending')")
+    suspend fun clearCompletedTransfers()
+}

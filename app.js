@@ -186,7 +186,7 @@ function renderMessages() {
       </div>
       <div class="relay-banner"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="m8 11 8-4M8 13l8 4"/></svg><span>${escapeHtml(person.relaySummary || "Messages travel via Maya Iyer · 1 relay hop")}</span></div>
       <div class="message-stream" id="message-stream">${(messagesByPerson[activePerson] || []).map((message) => renderMessage(message)).join("")}</div>
-      <div class="composer-wrap"><form class="composer" id="message-form"><textarea id="message-input" rows="1" placeholder="Write a message..." aria-label="Write a message"></textarea><div class="composer-bottom"><div class="composer-tools"><button type="button" class="tool-button" aria-label="Attach a file" data-action="attach">＋</button><button type="button" class="tool-button" aria-label="Add emoji" data-action="emoji">☺</button></div><button type="submit" class="send-button">Send <svg viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button></div></form><div class="composer-hint">Messages sync directly with nearby devices · No internet needed</div></div>
+      <div class="composer-wrap"><form class="composer" id="message-form"><input id="chat-attach-input" type="file" hidden /><textarea id="message-input" rows="1" placeholder="Write a message..." aria-label="Write a message"></textarea><div class="composer-bottom"><div class="composer-tools"><button type="button" class="tool-button" aria-label="Attach a file" data-action="attach">＋</button><button type="button" class="tool-button" aria-label="Add emoji" data-action="emoji">☺</button></div><button type="submit" class="send-button">Send <svg viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button></div></form><div class="composer-hint">Messages sync directly with nearby devices · No internet needed</div></div>
     </section>
     <aside class="info-panel"><div class="info-title">Conversation details <button data-action="close-details">×</button></div><div class="info-person">${avatar(person)}<strong>${escapeHtml(person.name)}</strong><small>${escapeHtml(person.role)}</small></div><div class="info-section"><h3>Relay path</h3>${renderRelayPath(person)}<div class="route-note">Your message finds its way across campus, device by device.</div></div><div class="info-section"><h3>Shared files</h3>${renderSharedFiles(person)}</div></aside>
   </div>`;
@@ -542,7 +542,7 @@ document.addEventListener("click", async (event) => {
     render();
     showToast("Completed transfer history cleared");
   }
-  else if (action === "attach") showToast("Choose a note or file to share");
+  else if (action === "attach") document.querySelector("#chat-attach-input")?.click();
   else if (action === "emoji") { const input = document.querySelector("#message-input"); input.value += "😊"; input.focus(); }
   else if (action === "call") showToast("Voice calls are coming soon");
   else if (action === "search-chat") {
@@ -561,9 +561,17 @@ document.addEventListener("click", async (event) => {
     }
   }
   else if (action === "more" || action === "close-details") showToast("Conversation details are shown on the right");
-  else if (action === "announcement-share") showToast("Announcement link copied");
+  else if (action === "announcement-share") {
+    const card = event.target.closest(".announcement-card");
+    const headline = card?.querySelector("h2")?.textContent || "Campus announcement";
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(headline).catch(() => {});
+    showToast(`Copied “${headline}” to share`);
+  }
   else if (action === "download-all") showToast("Your shared notes are available offline");
-  else if (action === "new-message") showToast("Choose a classmate from the list to start a conversation");
+  else if (action === "new-message") {
+    document.querySelector("#contact-search")?.focus();
+    showToast("Type a classmate's name to start chatting");
+  }
 });
 document.addEventListener("submit", async (event) => {
   if (event.target.id !== "message-form") return;
@@ -607,10 +615,58 @@ document.addEventListener("input", (event) => {
     row.style.display = row.querySelector(".contact-title strong").textContent.toLowerCase().includes(value) ? "" : "none";
   });
 });
-document.addEventListener("change", (event) => {
-  if (event.target.id !== "share-file-input") return;
-  addSharedFiles(event.target.files);
-  event.target.value = "";
+document.addEventListener("change", async (event) => {
+  if (event.target.id === "share-file-input") {
+    addSharedFiles(event.target.files);
+    event.target.value = "";
+    return;
+  }
+  if (event.target.id === "chat-attach-input") {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const ext = file.name.split(".").pop().toUpperCase().slice(0, 4) || "FILE";
+    const sizeLabel = formatFileSize(file.size);
+    if (apiAvailable) {
+      try {
+        const { message } = await apiRequest(`/api/conversations/${encodeURIComponent(activePerson)}/messages`, {
+          method: "POST",
+          body: JSON.stringify({
+            attachment: {
+              fileName: file.name,
+              badge: ext,
+              mimeType: file.type || "application/octet-stream",
+              sizeBytes: file.size,
+              sizeLabel,
+            },
+          }),
+        });
+        if (!messagesByPerson[activePerson]) messagesByPerson[activePerson] = [];
+        messagesByPerson[activePerson].push(message);
+        const conv = people.find((p) => p.id === activePerson);
+        if (conv) {
+          conv.preview = `Shared ${file.name}`;
+          conv.time = "Just now";
+          conv.unread = false;
+        }
+        render();
+        showToast(`Attached ${file.name} and saved`);
+        return;
+      } catch (error) {
+        showToast(error.message);
+        return;
+      }
+    }
+    if (!messagesByPerson[activePerson]) messagesByPerson[activePerson] = [];
+    messagesByPerson[activePerson].push({
+      from: "me",
+      attachment: true,
+      attachmentFile: { name: file.name, badge: ext, subtitle: `${sizeLabel} · Ready offline` },
+      time: new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
+    });
+    render();
+    showToast(`Attached ${file.name}`);
+  }
 });
 document.addEventListener("dragover", (event) => {
   if (!event.target.closest("#file-drop-zone")) return;

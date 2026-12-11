@@ -1,2 +1,0 @@
-# JSS BitChat Proguard Rules
-

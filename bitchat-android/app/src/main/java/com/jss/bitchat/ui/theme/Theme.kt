@@ -1,46 +1,44 @@
 package com.jss.bitchat.ui.theme
 
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
-)
-
-private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40
+private val CampusDarkColorScheme = darkColorScheme(
+    primary = CampusGreen,
+    onPrimary = Color(0xFF0A140E),
+    primaryContainer = CampusGreenSoft,
+    onPrimaryContainer = CampusGreenHighlight,
+    secondary = CampusGreenDark,
+    onSecondary = CampusInk,
+    secondaryContainer = CampusSurfaceElevated,
+    onSecondaryContainer = CampusInk,
+    tertiary = CampusAmberText,
+    onTertiary = Color(0xFF1F160C),
+    background = CampusBg,
+    onBackground = CampusInk,
+    surface = CampusSurface,
+    onSurface = CampusInk,
+    surfaceVariant = CampusSurfaceElevated,
+    onSurfaceVariant = CampusMuted,
+    outline = CampusBorder,
+    outlineVariant = CampusBorder,
+    error = CampusErrorText,
+    onError = Color(0xFF1F0A0A),
+    errorContainer = CampusErrorBg,
+    onErrorContainer = CampusErrorText
 )
 
 @Composable
 fun JSSBitChatTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    darkTheme: Boolean = true,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
-
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = CampusDarkColorScheme,
         typography = Typography,
         content = content
     )
 }
-

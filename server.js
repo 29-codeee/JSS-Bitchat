@@ -49,6 +49,22 @@ export function createApp(repo) {
   );
 
   app.get(
+    "/api/peers",
+    asyncHandler(async (_req, res) => {
+      const mesh = await repo.getMeshStatus();
+      res.json(mesh);
+    })
+  );
+
+  app.post(
+    "/api/peers/sync",
+    asyncHandler(async (req, res) => {
+      const peer = await repo.syncMeshPeer(req.body || {});
+      res.status(201).json({ peer });
+    })
+  );
+
+  app.get(
     "/api/conversations",
     asyncHandler(async (_req, res) => {
       const conversations = await repo.listConversations();

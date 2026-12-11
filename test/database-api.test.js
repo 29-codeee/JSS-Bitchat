@@ -148,4 +148,27 @@ describe("Common PostgreSQL Database & REST API", () => {
     const remaining = await request(app).get("/api/transfers").expect(200);
     assert.equal(remaining.body.transfers.length, 0);
   });
+
+  it("syncs discovered Android BLE peers via /api/peers/sync and exposes /api/peers", async () => {
+    await request(app)
+      .post("/api/peers/sync")
+      .send({ peerHexId: "invalid-hex", fullName: "Bad Peer" })
+      .expect(400);
+
+    const synced = await request(app)
+      .post("/api/peers/sync")
+      .send({
+        peerHexId: "abcdef0123456789abcdef0123456789",
+        fullName: "Sanjay Kumar",
+        roleLabel: "Computer Science · Year 3",
+        campus: "JSS Campus",
+        signalBars: 5,
+      })
+      .expect(201);
+    assert.equal(synced.body.peer.name, "Sanjay Kumar");
+    assert.equal(synced.body.peer.peerHexId, "abcdef0123456789abcdef0123456789");
+
+    const peersRes = await request(app).get("/api/peers").expect(200);
+    assert.ok(peersRes.body.peers.some((p) => p.name === "Sanjay Kumar"));
+  });
 });

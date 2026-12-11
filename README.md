@@ -1,58 +1,44 @@
-# jsschat
-A decentralised, offline Bluetooth Low Energy mesh messaging application for JSSATE Bengaluru, featuring multi-hop communication, encrypted private messaging, group chatrooms, file sharing and role-based departmental broadcasts.
-# CampusCall
+# JSS BitChat (Common — Campus, Connected)
 
-A Bluetooth-based campus communication application designed to help students communicate when regular campus network connectivity is poor or unavailable.
+An offline-first Bluetooth Low Energy (BLE) mesh campus communication platform for low-network regions. Students and faculty can exchange direct & group messages, broadcast campus announcements, share study notes, and transfer files peer-to-peer without internet connectivity.
 
-## Project Overview
+## Unified Architecture
 
-CampusCall is a proposed Android application that aims to enable communication between students using Bluetooth-based connectivity.
+This repository integrates all three layers developed across the team branches (`shreya_frontend`, `DataBase-L`, `sanjay_changes`, and `develop`):
 
-The goal is to explore an alternative way for students to communicate within a campus environment, particularly in situations where internet or Wi-Fi connectivity is unreliable.
+1. **Android Offline BLE Mesh App (`bitchat-android/`)**
+   - **BLE Mesh Engine (`core/bluetooth/`, `core/mesh/`, `core/protocol/`, `service/`)**: Dual-role BLE GATT client/server, framing & reassembly, controlled multi-hop flooding with TTL & duplicate suppression, end-to-end ACKs with exponential backoff retries, broadcast delivery, and a foreground service (`MeshForegroundService`).
+   - **Application Mesh Protocol (`core/protocol/MeshAppPayload.kt`)**: Compact JSON payloads over `MeshPacket` for peer profile sync, 1-to-1 & group chat messages, campus announcements, shared study notes, and chunked P2P file transfers (`FileOffer` / `FileResponse` / `FileChunk`).
+   - **On-Device Offline Database (`data/local/db/`, `data/repository/BitChatRepository.kt`)**: Android Room SQLite database mirroring the relational schema from `database/schema.sql` (`users`, `conversations`, `messages`, `announcements`, `shared_notes`, `file_transfers`), persisted locally for 100% offline use.
+   - **Jetpack Compose UI (`ui/`)**: Dark-green "Common — Campus, connected" Material 3 interface featuring 5 tabs — **Messages**, **Bulletin (Announcements)**, **Notes**, **Files**, and **Mesh** (BLE controls, permission flow, profile editor, live peer list, and mesh telemetry log).
 
-## Project Goals
+2. **Web & PostgreSQL Campus Companion (repo root)**
+   - **Web UI**: `index.html`, `styles.css`, `app.js`
+   - **Node.js + Express REST API**: `server.js`, `db/repository.js`, `db/index.js`
+   - **PostgreSQL Schema & Seed**: `database/schema.sql`, `database/seed.sql`, `database/docker-compose.yml`
+   - Supports both standalone PostgreSQL and zero-install embedded PostgreSQL via PGlite (`USE_EMBEDDED_PG=true`).
 
-- Explore Bluetooth-based communication between Android devices.
-- Develop a simple and user-friendly Android application.
-- Investigate reliable device discovery and connection.
-- Explore voice communication capabilities.
-- Build and test the application collaboratively.
+## Running the Android App
 
-## Technology Stack
+1. Open the `bitchat-android/` folder in **Android Studio** (JDK 17, Android SDK 34).
+2. Run unit & mesh simulation tests:
+   ```powershell
+   cd bitchat-android
+   .\gradlew.bat testDebugUnitTest
+   ```
+3. Build and install the debug APK onto two Android phones (API 26+) to test live Bluetooth LE mesh discovery, chat, announcements, shared notes, and file transfer:
+   ```powershell
+   .\gradlew.bat assembleDebug
+   ```
 
-*Currently planned; final technologies are yet to be confirmed.*
+## Running the Web + PostgreSQL Companion Server
 
-- **Platform:** Android
-- **Programming Language:** Kotlin
-- **Communication:** Bluetooth
-- **Database:** To be decided
-- **Backend:** To be decided
+```powershell
+npm install
+npm test
 
-## Team Responsibilities
-
-| Member | Responsibility |
-|---|---|
-| Member 1 | Repository management, coordination and integration |
-| Member 2 | Frontend / Android UI |
-| Member 3 | Database |
-| Member 4 | Bluetooth networking and backend |
-
-## Development Status
-
-<text>Project initiation and initial team planning.</text>
-
-The architecture, detailed features, database design and implementation plan are currently being discussed.
-
-## Collaboration
-
-This project is developed collaboratively by a team of four members.
-
-- `main` – stable project version.
-- `develop` – integration branch.
-- Feature branches – individual development work.
-
-Changes should be submitted through Pull Requests targeting `develop` for review.
-
-## Project Status
-
-**Early planning and development stage.**
+# Run immediately with embedded PostgreSQL (no Docker required)
+$env:USE_EMBEDDED_PG = "true"
+npm start
+```
+Then open `http://localhost:3000`.

@@ -3,7 +3,7 @@ package com.jss.bitchat
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import com.jss.bitchat.ui.mesh.MeshScreen
+import com.jss.bitchat.ui.BitChatApp
 import com.jss.bitchat.ui.theme.JSSBitChatTheme
 import dagger.hilt.android.AndroidEntryPoint
 
@@ -12,8 +12,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            JSSBitChatTheme {
-                MeshScreen()
+            JSSBitChatTheme(darkTheme = true, dynamicColor = false) {
+                BitChatApp()
             }
         }
     }

@@ -608,8 +608,51 @@ export function createRepository(db) {
     };
   }
 
+  async function syncMeshPeer({ peerHexId, fullName, roleLabel = "Nearby BLE Peer", campus = "JSS Campus", signalBars = 5 }) {
+    const cleanHex = typeof peerHexId === "string" ? peerHexId.trim().toLowerCase() : "";
+    if (!/^[0-9a-f]{32}$/.test(cleanHex)) {
+      const error = new Error("peerHexId must be a 32-character lowercase hex PeerId");
+      error.statusCode = 400;
+      throw error;
+    }
+    const cleanName = typeof fullName === "string" && fullName.trim() ? fullName.trim() : `Peer ${cleanHex.slice(0, 6).toUpperCase()}`;
+    const parts = cleanName.split(/\s+/).filter(Boolean);
+    const initials = (parts.length > 1 ? `${parts[0][0]}${parts[1][0]}` : cleanName.slice(0, 2)).toUpperCase();
+    const id = `peer-${cleanHex.slice(0, 12)}`;
+
+    const { rows } = await db.query(
+      `INSERT INTO users (id, peer_hex_id, full_name, initials, avatar_color, role_label, campus, status_label, is_self, is_nearby, signal_bars, last_seen_at)
+       VALUES ($1, $2, $3, $4, 'avatar-maya', $5, $6, 'BLE Connected', FALSE, TRUE, $7, NOW())
+       ON CONFLICT (peer_hex_id) DO UPDATE SET
+         full_name = EXCLUDED.full_name,
+         initials = EXCLUDED.initials,
+         role_label = EXCLUDED.role_label,
+         campus = EXCLUDED.campus,
+         status_label = 'BLE Connected',
+         is_nearby = TRUE,
+         signal_bars = EXCLUDED.signal_bars,
+         last_seen_at = NOW()
+       RETURNING id, peer_hex_id, full_name, initials, avatar_color, role_label, campus, status_label, signal_bars`,
+      [id, cleanHex, cleanName, initials, roleLabel, campus, Math.max(0, Math.min(5, Number(signalBars) || 5))]
+    );
+    const p = rows[0];
+    return {
+      id: p.id,
+      peerHexId: p.peer_hex_id,
+      name: p.full_name,
+      initials: p.initials,
+      color: p.avatar_color,
+      role: p.role_label,
+      campus: p.campus,
+      status: p.status_label,
+      signalBars: Number(p.signal_bars),
+    };
+  }
+
   return {
     getBootstrap,
+    getMeshStatus,
+    syncMeshPeer,
     listConversations,
     markConversationRead,
     listMessages,
