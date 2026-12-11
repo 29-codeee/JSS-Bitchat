@@ -34,3 +34,8 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# Node.js & PostgreSQL local backend
+node_modules/
+.env
+.pgdata/

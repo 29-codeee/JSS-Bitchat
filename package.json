@@ -1,0 +1,24 @@
+{
+  "name": "common-campus-db",
+  "version": "1.0.0",
+  "description": "PostgreSQL database and REST API for Common — Campus, connected",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "db:init": "node db/init.js",
+    "db:start": "powershell -ExecutionPolicy Bypass -File database/start-postgres.ps1",
+    "db:stop": "powershell -ExecutionPolicy Bypass -File database/stop-postgres.ps1",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.2.15",
+    "supertest": "^7.0.0"
+  }
+}
