@@ -259,6 +259,9 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                     },
                     onRenameConversation = { newName ->
                         viewModel.renameConversation(activeConversation.id, newName)
+                    },
+                    onRetryMessage = { msgId ->
+                        viewModel.retryMessage(msgId)
                     }
                 )
             } else {

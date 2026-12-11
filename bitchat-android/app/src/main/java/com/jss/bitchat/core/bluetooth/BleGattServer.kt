@@ -14,6 +14,7 @@ import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -41,6 +42,9 @@ class BleGattServer(
 
         /** Returns the local handshake when a peer reads CONTROL. */
         fun onControlRead(address: String): ByteArray?
+
+        /** Returns true if the peripheral link for [address] is READY to receive RX frames. */
+        fun isPeerReady(address: String): Boolean = true
 
         fun onNotificationSent(address: String, status: Int)
     }
@@ -143,39 +147,49 @@ class BleGattServer(
             ?.getCharacteristic(BleUuids.TX_CHARACTERISTIC_UUID)
             ?: return false
 
-        val deferred = CompletableDeferred<Int>()
-        client.pendingNotification = deferred
+        for (attempt in 0 until 3) {
+            val deferred = CompletableDeferred<Int>()
+            client.pendingNotification = deferred
 
-        val initiated = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                server.notifyCharacteristicChanged(
-                    client.device,
-                    characteristic,
-                    false,
-                    value
-                ) == BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                characteristic.value = value
-                @Suppress("DEPRECATION")
-                server.notifyCharacteristicChanged(client.device, characteristic, false)
+            val initiated = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    server.notifyCharacteristicChanged(
+                        client.device,
+                        characteristic,
+                        false,
+                        value
+                    ) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    characteristic.value = value
+                    @Suppress("DEPRECATION")
+                    server.notifyCharacteristicChanged(client.device, characteristic, false)
+                }
+            } catch (_: SecurityException) {
+                false
             }
-        } catch (_: SecurityException) {
-            false
-        }
 
-        if (!initiated) {
+            if (!initiated) {
+                if (client.pendingNotification === deferred) {
+                    client.pendingNotification = null
+                }
+                if (attempt < 2) {
+                    delay(50L * (attempt + 1))
+                    continue
+                }
+                return false
+            }
+
+            val status = withTimeoutOrNull(timeoutMs) { deferred.await() }
             if (client.pendingNotification === deferred) {
                 client.pendingNotification = null
             }
-            return false
+            if (status == BluetoothGatt.GATT_SUCCESS) return true
+            if (attempt < 2) {
+                delay(50L * (attempt + 1))
+            }
         }
-
-        val status = withTimeoutOrNull(timeoutMs) { deferred.await() }
-        if (client.pendingNotification === deferred) {
-            client.pendingNotification = null
-        }
-        return status == BluetoothGatt.GATT_SUCCESS
+        return false
     }
 
     /**
@@ -362,7 +376,17 @@ class BleGattServer(
                             client.mtu = impliedMtu
                         }
                         when (characteristic.uuid) {
-                            BleUuids.RX_CHARACTERISTIC_UUID -> listener.onRxFrame(address, value)
+                            BleUuids.RX_CHARACTERISTIC_UUID -> {
+                                if (!listener.isPeerReady(address)) {
+                                    // Peripheral restarted and hasn't handshaked with this Central yet:
+                                    // return GATT_FAILURE so Central detects the desync and re-handshakes.
+                                    if (responseNeeded) {
+                                        sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
+                                    }
+                                    return
+                                }
+                                listener.onRxFrame(address, value)
+                            }
                             BleUuids.CONTROL_CHARACTERISTIC_UUID -> listener.onControlFrame(address, value)
                         }
                     }

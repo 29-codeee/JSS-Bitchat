@@ -452,7 +452,8 @@ fun ChatThreadScreen(
     onBack: () -> Unit,
     onSendMessage: (String, Uri?) -> Unit,
     onOpenAttachment: (String?) -> Unit = {},
-    onRenameConversation: (String) -> Unit = {}
+    onRenameConversation: (String) -> Unit = {},
+    onRetryMessage: (Long) -> Unit = {}
 ) {
     var draftText by remember { mutableStateOf("") }
     var showDetailsDialog by remember { mutableStateOf(false) }
@@ -565,7 +566,8 @@ fun ChatThreadScreen(
                 MessageItemView(
                     message = msg,
                     conversation = conversation,
-                    onOpenAttachment = onOpenAttachment
+                    onOpenAttachment = onOpenAttachment,
+                    onRetryMessage = onRetryMessage
                 )
             }
         }
@@ -683,7 +685,8 @@ fun ChatThreadScreen(
 private fun MessageItemView(
     message: MessageEntity,
     conversation: ConversationEntity,
-    onOpenAttachment: (String?) -> Unit
+    onOpenAttachment: (String?) -> Unit,
+    onRetryMessage: (Long) -> Unit
 ) {
     when (message.entryType) {
         "day_divider" -> {
@@ -821,8 +824,11 @@ private fun MessageItemView(
                         }
                     }
 
+                    val canRetry = isMine && (message.deliveryStatus == "failed" || message.deliveryStatus == "queued")
                     Row(
-                        modifier = Modifier.padding(top = 3.dp, start = 4.dp, end = 4.dp),
+                        modifier = Modifier
+                            .padding(top = 3.dp, start = 4.dp, end = 4.dp)
+                            .clickable(enabled = canRetry) { onRetryMessage(message.id) },
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -835,8 +841,8 @@ private fun MessageItemView(
                             val (tick, tickColor) = when (message.deliveryStatus) {
                                 "delivered", "read" -> "✓✓" to CampusGreen
                                 "relayed" -> "✓" to CampusGreenHighlight
-                                "failed" -> "!" to CampusErrorText
-                                else -> "…" to CampusMuted
+                                "failed" -> "! Tap to retry" to CampusErrorText
+                                else -> "… Tap to retry" to CampusMuted
                             }
                             Text(
                                 text = tick,

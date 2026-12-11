@@ -205,6 +205,51 @@ class BitChatRepository @Inject constructor(
         return ActionResult.Success("Renamed to $cleanName")
     }
 
+    suspend fun retryMessage(messageId: Long): ActionResult {
+        ensureInitialized()
+        val msg = dao.getMessageById(messageId)
+            ?: return ActionResult.Error("Message not found")
+        if (msg.senderId != "me" || msg.entryType != "message") {
+            return ActionResult.Error("Only outgoing messages can be retried")
+        }
+        val conv = dao.getConversationById(msg.conversationId)
+            ?: return ActionResult.Error("Conversation not found")
+        val self = dao.getSelfUser()
+            ?: return ActionResult.Error("Complete your profile setup first")
+
+        if (!session.isRunning() || session.readyPeers().isEmpty()) {
+            return ActionResult.Error("No active BLE peer connected yet")
+        }
+
+        val payload = MeshAppPayload.Chat(
+            conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
+            isGroup = conv.isGroup,
+            groupTitle = if (conv.isGroup) conv.title else null,
+            senderName = self.fullName,
+            senderInitials = self.initials,
+            senderColor = self.avatarColor,
+            text = msg.body.orEmpty(),
+            attachmentName = msg.attachmentName,
+            attachmentBadge = msg.attachmentBadge,
+            attachmentSizeLabel = msg.attachmentSizeLabel,
+            sentAtEpochMs = msg.createdAt
+        )
+
+        val msgKey = if (conv.isGroup) {
+            session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
+        } else {
+            val targetPeer = conv.peerHexId?.let { runCatching { PeerId(it) }.getOrNull() }
+                ?: return ActionResult.Error("Peer ID unavailable")
+            val (wireBytes, _) = wrapForDirectPeer(targetPeer, payload)
+            session.sendMessage(targetPeer, wireBytes)
+        } ?: return ActionResult.Error("BLE mesh is not running")
+
+        val keyHex = msgKey.toString()
+        val status = if (earlyAcks.remove(keyHex)) "delivered" else "relayed"
+        dao.updateMessagePacketAndStatus(msg.id, keyHex, status)
+        return ActionResult.Success("Resent over BLE mesh")
+    }
+
     suspend fun markConversationRead(conversationId: String) {
         dao.markConversationRead(conversationId)
     }
@@ -813,7 +858,8 @@ class BitChatRepository @Inject constructor(
                         ciphertextBase64 = decoded.ciphertextBase64
                     )
                 } catch (_: Exception) {
-                    recordActivity("E2EE decrypt rejected", "Could not decrypt packet from ${sourceHex.take(8)}…")
+                    recordActivity("E2EE decrypt rejected", "Resyncing keys with ${sourceHex.take(8)}…")
+                    runCatching { PeerId(sourceHex) }.getOrNull()?.let { sendOwnProfileTo(it) }
                     return
                 }
                 // Remember sender's public key for encrypted replies
@@ -915,6 +961,9 @@ class BitChatRepository @Inject constructor(
             )
         }
         recordActivity("Peer profile synced", "${profile.fullName} ($statusText)")
+        runCatching { PeerId(sourceHex) }.getOrNull()?.let { targetPeer ->
+            flushQueuedMessages(convId, targetPeer)
+        }
     }
 
     private suspend fun handleInboundChat(

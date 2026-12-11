@@ -151,6 +151,12 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun retryMessage(messageId: Long) {
+        viewModelScope.launch {
+            emitResult(repository.retryMessage(messageId))
+        }
+    }
+
     fun postAnnouncement(tag: String, title: String, body: String) {
         viewModelScope.launch {
             emitResult(repository.postAnnouncement(tag, title, body))

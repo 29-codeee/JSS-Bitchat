@@ -108,6 +108,12 @@ class BleConnectionManager(
             return if (started) localHandshake.toByteArray() else null
         }
 
+        override fun isPeerReady(address: String): Boolean {
+            return synchronized(lock) {
+                peripheralLinksByAddress[address]?.session?.isReady == true
+            }
+        }
+
         override fun onNotificationSent(address: String, status: Int) {
             // Notification delivery is awaited via BleGattServer.sendTxSuspend.
         }
@@ -337,7 +343,11 @@ class BleConnectionManager(
         delay(300L)
         if (!isCurrentLink(link)) return
 
-        val discovery = client.discoverServices()
+        var discovery = client.discoverServices()
+        if (discovery !is GattOpResult.Success && isCurrentLink(link)) {
+            delay(500L)
+            discovery = client.discoverServices()
+        }
         if (discovery !is GattOpResult.Success) {
             failLink(link, "Service discovery failed: ${describe(discovery)}")
             return
@@ -531,12 +541,14 @@ class BleConnectionManager(
                 }
 
                 if (result !is GattOpResult.Success) {
-                    // If the remote phone restarted its GATT server and our cached
-                    // handle became invalid (status=1 / GATT_INVALID_HANDLE) or the
-                    // stack reported a fatal GATT error (status=133), drop this
-                    // stale link so reconnect rebuilds clean GATT handles.
-                    if (result is GattOpResult.Failure && (result.status == 1 || result.status == 133)) {
-                        failLink(link, "Stale GATT handle (status=${result.status}); reconnecting")
+                    // On fatal or out-of-sync GATT errors (status=1 invalid handle,
+                    // status=8/19/22/133 link error, status=257 GATT_FAILURE from
+                    // a restarted peer, or timeout), tear down the stale link so
+                    // reconnect rebuilds clean GATT handles and re-handshakes.
+                    val isFatalLinkError = result is GattOpResult.Timeout ||
+                        (result is GattOpResult.Failure && result.status in FATAL_GATT_STATUSES)
+                    if (isFatalLinkError) {
+                        failLink(link, "BLE link out-of-sync (${describe(result)}); reconnecting")
                     }
                     return@withLock SendResult.Rejected(
                         "Write to $peerId failed: ${describe(result)}"
@@ -744,6 +756,7 @@ class BleConnectionManager(
          * and never triggers Prepared/Long Writes or GATT_INVALID_HANDLE errors.
          */
         private const val MAX_SAFE_GATT_FRAGMENT_BYTES = 200
+        private val FATAL_GATT_STATUSES = setOf(1, 8, 19, 22, 133, 257)
 
         /**
          * Convenience factory for the common case where the app supplies a
