@@ -45,11 +45,15 @@ class BleLinkSession(
     /**
      * Usable characteristic value size for fragment payloads.
      *
-     * Android's ATT write/notification payload is MTU - 3 bytes. The framing
-     * layer must remain correct even at the minimum 20-byte payload.
+     * Android's ATT write/notification payload is MTU - 3 bytes, and the
+     * Bluetooth Core Spec / Android 14 BluetoothGatt hard-caps any single
+     * characteristic attribute value at 512 bytes (even when MTU is 517).
      */
     fun usableAttPayloadBytes(): Int {
-        return maxOf(BleFramingConstants.MIN_USABLE_ATT_PAYLOAD_BYTES, mtu - ATT_OVERHEAD_BYTES)
+        return (mtu - ATT_OVERHEAD_BYTES).coerceIn(
+            BleFramingConstants.MIN_USABLE_ATT_PAYLOAD_BYTES,
+            MAX_GATT_ATTRIBUTE_VALUE_BYTES
+        )
     }
 
     @Synchronized
@@ -165,6 +169,13 @@ class BleLinkSession(
     companion object {
         const val DEFAULT_ATT_MTU: Int = 23
         const val ATT_OVERHEAD_BYTES: Int = 3
+
+        /**
+         * Bluetooth Core Spec & Android 14 BluetoothGatt.GATT_MAX_ATTR_LEN cap.
+         * Passing >512 bytes to BluetoothGatt.writeCharacteristic throws
+         * IllegalArgumentException on Android 14+ when MTU negotiates to 517.
+         */
+        const val MAX_GATT_ATTRIBUTE_VALUE_BYTES: Int = 512
 
         /**
          * Minimum MTU for a 27-byte CONTROL write/read/notification.

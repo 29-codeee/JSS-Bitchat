@@ -130,6 +130,12 @@ class BleLinkSessionTest {
     }
 
     @Test
+    fun `android 14 MTU 517 is capped at 512-byte GATT attribute value limit`() {
+        val session = connectedSession(mtu = 517)
+        assertEquals(512, session.usableAttPayloadBytes())
+    }
+
+    @Test
     fun `in-memory identity generates a valid 32-character hexadecimal PeerId`() {
         val identity = InMemoryLocalPeerIdentity()
         assertEquals(32, identity.peerId.value.length)

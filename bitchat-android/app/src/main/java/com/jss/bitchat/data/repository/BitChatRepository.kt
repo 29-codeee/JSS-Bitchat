@@ -119,6 +119,7 @@ class BitChatRepository @Inject constructor(
 
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
     private val incomingBuffers = ConcurrentHashMap<String, IncomingChunkBuffer>()
+    private val earlyAcks = ConcurrentHashMap.newKeySet<String>()
 
     val meshSessionState: StateFlow<MeshSessionState> = session.state
     val selfProfile: Flow<PeerEntity?> = dao.observeSelfUser()
@@ -320,6 +321,12 @@ class BitChatRepository @Inject constructor(
             }
         }
 
+        val resolvedDeliveryStatus = if (packetIdHex != null && earlyAcks.remove(packetIdHex)) {
+            "delivered"
+        } else {
+            deliveryStatus
+        }
+
         dao.insertMessage(
             MessageEntity(
                 packetId = packetIdHex ?: UUID.randomUUID().toString(),
@@ -333,7 +340,7 @@ class BitChatRepository @Inject constructor(
                 attachmentBadge = attachmentBadge,
                 attachmentSizeLabel = attachmentSizeLabel,
                 attachmentLocalPath = savedAttachmentPath,
-                deliveryStatus = deliveryStatus,
+                deliveryStatus = resolvedDeliveryStatus,
                 displayTime = displayTime,
                 createdAt = now
             )
@@ -750,7 +757,9 @@ class BitChatRepository @Inject constructor(
                     is MeshEvent.MessageDelivered -> handleDeliveredPacket(event)
 
                     is MeshEvent.EndToEndAckReceived -> {
-                        dao.updateMessageDeliveryStatus(event.messageId.toString(), "delivered")
+                        val ackHex = event.messageId.toString()
+                        earlyAcks.add(ackHex)
+                        dao.updateMessageDeliveryStatus(ackHex, "delivered")
                         recordActivity("End-to-end ACK", "Confirmed by ${event.acknowledgedBy.value.take(8)}…")
                     }
 
