@@ -1,5 +1,7 @@
 package com.jss.bitchat.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,7 +33,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -92,6 +97,34 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
     LaunchedEffect(Unit) {
         viewModel.toasts.collect { message ->
             snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    // Automatically request BLE permissions (first launch) and start the BLE
+    // mesh once per app launch so users connect without extra clicks.
+    var autoStartAttempted by rememberSaveable { mutableStateOf(false) }
+    val autoPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val stillMissing = viewModel.missingPermissions()
+        if (stillMissing.isEmpty()) {
+            viewModel.startMesh()
+        } else {
+            viewModel.onPermissionDenied(stillMissing)
+            viewModel.showToast("Allow Nearby Devices / Bluetooth permission to connect to peers")
+        }
+    }
+
+    LaunchedEffect(selfProfile?.id) {
+        if (!autoStartAttempted && meshState is MeshUiState.Stopped) {
+            autoStartAttempted = true
+            val missing = viewModel.missingPermissions()
+            if (missing.isEmpty()) {
+                viewModel.startMesh()
+            } else {
+                val toRequest = missing + viewModel.optionalPermissions()
+                autoPermissionLauncher.launch(toRequest.toTypedArray())
+            }
         }
     }
 
