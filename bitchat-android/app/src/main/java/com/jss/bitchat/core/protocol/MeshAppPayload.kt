@@ -24,7 +24,21 @@ sealed interface MeshAppPayload {
         val initials: String,
         val avatarColor: String,
         val roleLabel: String,
-        val campus: String
+        val campus: String,
+        val publicKeyBase64: String? = null
+    ) : MeshAppPayload
+
+    /**
+     * End-to-end encrypted envelope (ECDH P-256 + AES-256-GCM) wrapping any
+     * private 1-to-1 [MeshAppPayload] so intermediate multi-hop relay nodes
+     * cannot inspect or tamper with the plaintext.
+     */
+    @Serializable
+    @SerialName("e2ee")
+    data class EncryptedEnvelope(
+        val senderPublicKeyBase64: String,
+        val ivBase64: String,
+        val ciphertextBase64: String
     ) : MeshAppPayload
 
     @Serializable

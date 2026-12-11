@@ -27,6 +27,7 @@ data class PeerEntity(
     val isNearby: Boolean = false,
     val isBleConnected: Boolean = false,
     val signalBars: Int = 4,
+    val publicKeyBase64: String? = null,
     val lastSeenAt: Long = System.currentTimeMillis()
 )
 
