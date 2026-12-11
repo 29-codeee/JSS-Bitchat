@@ -127,7 +127,7 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                                 BrandMark()
                                 Column {
                                     Text(
-                                        text = "jss bitchat.",
+                                        text = "JSS Bitchat",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = CampusInk
