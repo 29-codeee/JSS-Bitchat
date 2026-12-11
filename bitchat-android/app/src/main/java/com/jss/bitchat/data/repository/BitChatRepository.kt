@@ -771,9 +771,15 @@ class BitChatRepository @Inject constructor(
                         recordActivity("Packet rejected", event.reason)
                     }
 
+                    is MeshEvent.LinkSendFailed -> {
+                        recordActivity(
+                            "BLE write failed",
+                            "${event.targetPeer.value.take(8)}…: ${event.reason}"
+                        )
+                    }
+
                     is MeshEvent.DuplicateDropped,
-                    is MeshEvent.ForwardingQueueFull,
-                    is MeshEvent.LinkSendFailed -> Unit
+                    is MeshEvent.ForwardingQueueFull -> Unit
                 }
             }
         }
