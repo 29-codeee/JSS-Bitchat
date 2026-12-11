@@ -501,7 +501,11 @@ fun ChatThreadScreen(
                         color = CampusInk
                     )
                     Text(
-                        text = if (isBleLive) "Bluetooth LE Mesh · Direct peer" else conversation.statusLabel,
+                        text = when {
+                            conversation.isGroup -> conversation.statusLabel
+                            isBleLive -> "Bluetooth LE Mesh · Connected"
+                            else -> "Offline · waiting for BLE link"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isBleLive) CampusGreenHighlight else CampusMuted
                     )

@@ -330,9 +330,11 @@ class BleConnectionManager(
             return
         }
 
-        // Brief settle delay avoids Android GATT status 133 / stale service cache
-        // right after ACL connection comes up.
-        delay(250L)
+        // Clear any stale cached GATT attribute handles (prevents status=1
+        // GATT_INVALID_HANDLE when the remote phone restarted its GATT server)
+        // and settle briefly before service discovery.
+        client.refreshDeviceCache()
+        delay(300L)
         if (!isCurrentLink(link)) return
 
         val discovery = client.discoverServices()
@@ -499,10 +501,14 @@ class BleConnectionManager(
         }
 
         return link.sendMutex.withLock {
+            val safeAttPayloadBytes = minOf(
+                link.session.usableAttPayloadBytes(),
+                MAX_SAFE_GATT_FRAGMENT_BYTES
+            )
             val fragments = try {
                 fragmenter.fragment(
                     logicalFrame = frame,
-                    usableAttPayloadBytes = link.session.usableAttPayloadBytes()
+                    usableAttPayloadBytes = safeAttPayloadBytes
                 )
             } catch (e: IllegalArgumentException) {
                 return@withLock SendResult.Rejected(e.message ?: "Frame fragmentation failed")
@@ -525,6 +531,13 @@ class BleConnectionManager(
                 }
 
                 if (result !is GattOpResult.Success) {
+                    // If the remote phone restarted its GATT server and our cached
+                    // handle became invalid (status=1 / GATT_INVALID_HANDLE) or the
+                    // stack reported a fatal GATT error (status=133), drop this
+                    // stale link so reconnect rebuilds clean GATT handles.
+                    if (result is GattOpResult.Failure && (result.status == 1 || result.status == 133)) {
+                        failLink(link, "Stale GATT handle (status=${result.status}); reconnecting")
+                    }
                     return@withLock SendResult.Rejected(
                         "Write to $peerId failed: ${describe(result)}"
                     )
@@ -724,6 +737,13 @@ class BleConnectionManager(
 
     companion object {
         private const val MAX_TRACKED_RECONNECTS = 128
+
+        /**
+         * Cap per-write GATT fragments at 200 bytes so every write fits inside
+         * a single BLE 4.2 DLE packet across all OEMs (Samsung/Xiaomi/Vivo/Pixel)
+         * and never triggers Prepared/Long Writes or GATT_INVALID_HANDLE errors.
+         */
+        private const val MAX_SAFE_GATT_FRAGMENT_BYTES = 200
 
         /**
          * Convenience factory for the common case where the app supplies a

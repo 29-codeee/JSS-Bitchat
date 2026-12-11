@@ -86,6 +86,21 @@ class BleGattClient(
             controlCharacteristic != null
     }
 
+    /**
+     * Clears Android's internal GATT service/handle cache for this device so
+     * reconnecting after the remote phone restarts its GATT server never hits
+     * stale attribute handles (GATT_INVALID_HANDLE / status=1).
+     */
+    fun refreshDeviceCache(): Boolean {
+        val current = gatt ?: return false
+        return try {
+            val refresh = current.javaClass.getMethod("refresh")
+            (refresh.invoke(current) as? Boolean) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @SuppressLint("MissingPermission")
     suspend fun discoverServices(): GattOpResult {
         return queue.enqueue(GattOpType.DISCOVER_SERVICES) {
