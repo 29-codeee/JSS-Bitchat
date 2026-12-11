@@ -256,10 +256,7 @@ class BleGattServer(
             characteristic: BluetoothGattCharacteristic
         ) {
             val address = device.address ?: return
-            if (offset != 0) {
-                sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
-                return
-            }
+            clients.computeIfAbsent(address) { ClientState(device) }
             if (characteristic.uuid != BleUuids.CONTROL_CHARACTERISTIC_UUID) {
                 sendResponse(device, requestId, BluetoothGatt.GATT_READ_NOT_PERMITTED, offset, null)
                 return
@@ -270,18 +267,12 @@ class BleGattServer(
                 sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
                 return
             }
-            val maxReadBytes = (clients[address]?.mtu ?: BleLinkSession.DEFAULT_ATT_MTU) - 1
-            if (value.size > maxReadBytes) {
-                sendResponse(
-                    device,
-                    requestId,
-                    BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH,
-                    offset,
-                    null
-                )
+            if (offset < 0 || offset > value.size) {
+                sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
                 return
             }
-            sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+            val slice = if (offset == 0) value else value.copyOfRange(offset, value.size)
+            sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
 
         override fun onCharacteristicWriteRequest(
@@ -304,11 +295,10 @@ class BleGattServer(
                 else -> {
                     val address = device.address
                     if (address != null) {
-                        // A received value proves the link can carry at least
-                        // this many bytes, even if onMtuChanged arrives late.
-                        val client = clients[address]
+                        // Ensure client entry exists even if write precedes onConnectionStateChange.
+                        val client = clients.computeIfAbsent(address) { ClientState(device) }
                         val impliedMtu = value.size + BleLinkSession.ATT_OVERHEAD_BYTES
-                        if (client != null && impliedMtu > client.mtu) {
+                        if (impliedMtu > client.mtu) {
                             client.mtu = impliedMtu
                         }
                         when (characteristic.uuid) {
@@ -372,7 +362,7 @@ class BleGattServer(
                 status = BluetoothGatt.GATT_INVALID_OFFSET
             } else {
                 val address = device.address
-                val client = address?.let { clients[it] }
+                val client = address?.let { clients.computeIfAbsent(it) { ClientState(device) } }
                 val enabled = value != null && (
                     value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ||
                         value.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE)

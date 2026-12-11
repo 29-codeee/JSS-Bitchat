@@ -1,6 +1,8 @@
 package com.jss.bitchat.core.bluetooth
 
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.SystemClock
 import com.jss.bitchat.core.mesh.LinkEvent
@@ -59,6 +61,8 @@ class BleConnectionManager(
     private val reconnectJobs = HashMap<String, Job>()
 
     private var scanJob: Job? = null
+    private var advStateJob: Job? = null
+    private var scanStateJob: Job? = null
     private var started = false
 
     private class Link(
@@ -73,36 +77,25 @@ class BleConnectionManager(
 
     private val serverListener = object : BleGattServer.Listener {
         override fun onPeerConnected(address: String) {
+            // IMPORTANT: On Android, BluetoothGattServer.onConnectionStateChange
+            // also fires for outgoing connectGatt() Central links on the same ACL
+            // connection. Never call server.disconnect(address) here when a link
+            // already exists, or it will tear down our own Central connection!
             val existing = synchronized(lock) { linksByAddress[address] }
             if (existing != null) {
-                // A link to this address already exists; do not create a second
-                // local view of the same peer.
-                server.disconnect(address)
                 return
             }
 
-            val link = Link(
-                address = address,
-                role = BleLinkRole.PERIPHERAL,
-                session = BleLinkSession(
-                    localHandshake = localHandshake,
-                    role = BleLinkRole.PERIPHERAL,
-                    remoteAddress = address
-                ),
-                reassembler = FrameReassembler(),
-                client = null
-            )
-            link.session.onConnected()
-            synchronized(lock) {
-                if (linksByAddress[address] == null) {
-                    linksByAddress[address] = link
-                }
-            }
+            ensurePeripheralLink(address)
         }
 
         override fun onPeerDisconnected(address: String) {
             val link = synchronized(lock) { linksByAddress[address] } ?: return
-            handleLinkDown(link, "Peripheral disconnected")
+            // Only let server-side disconnect tear down PERIPHERAL links;
+            // CENTRAL links are managed by BleGattClient.onDisconnected.
+            if (link.role == BleLinkRole.PERIPHERAL) {
+                handleLinkDown(link, "Peripheral disconnected")
+            }
         }
 
         override fun onMtuChanged(address: String, mtu: Int) {
@@ -116,19 +109,39 @@ class BleConnectionManager(
         }
 
         override fun onControlFrame(address: String, value: ByteArray) {
-            val link = synchronized(lock) { linksByAddress[address] } ?: return
+            val link = synchronized(lock) { linksByAddress[address] }
+                ?: ensurePeripheralLink(address)
             handleIncomingControl(link, value)
         }
 
         override fun onControlRead(address: String): ByteArray? {
-            val exists = synchronized(lock) { linksByAddress.containsKey(address) }
-            return if (exists) localHandshake.toByteArray() else null
+            return if (started) localHandshake.toByteArray() else null
         }
 
         override fun onNotificationSent(address: String, status: Int) {
             // Notification failures are per-frame and are surfaced through the
             // send result. A failed indication does not necessarily mean the
             // link is gone, so keep the link alive.
+        }
+    }
+
+    private fun ensurePeripheralLink(address: String): Link {
+        synchronized(lock) {
+            linksByAddress[address]?.let { return it }
+            val link = Link(
+                address = address,
+                role = BleLinkRole.PERIPHERAL,
+                session = BleLinkSession(
+                    localHandshake = localHandshake,
+                    role = BleLinkRole.PERIPHERAL,
+                    remoteAddress = address
+                ),
+                reassembler = FrameReassembler(),
+                client = null
+            )
+            link.session.onConnected()
+            linksByAddress[address] = link
+            return link
         }
     }
 
@@ -157,14 +170,40 @@ class BleConnectionManager(
             _linkEvents.tryEmit(LinkEvent.Failed(null, "GATT server unavailable"))
         }
 
-        advertiser.startAdvertising()
+        advStateJob = scope.launch {
+            advertiser.state.collect { st ->
+                when (st) {
+                    is BleAdvertiseState.Failed ->
+                        _linkEvents.tryEmit(LinkEvent.Failed(null, "BLE Advertise: ${st.reason}"))
+                    BleAdvertiseState.Advertising ->
+                        _linkEvents.tryEmit(LinkEvent.Failed(null, "BLE Advertising active"))
+                    else -> Unit
+                }
+            }
+        }
+        scanStateJob = scope.launch {
+            scanner.state.collect { st ->
+                when (st) {
+                    is BleScanState.Failed ->
+                        _linkEvents.tryEmit(LinkEvent.Failed(null, "BLE Scan: ${st.reason}"))
+                    BleScanState.Scanning ->
+                        _linkEvents.tryEmit(LinkEvent.Failed(null, "BLE Scanning active"))
+                    else -> Unit
+                }
+            }
+        }
+
+        advertiser.startAdvertising(
+            advertiseMode = AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY,
+            txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+        )
 
         scanJob = scope.launch {
             scanner.discoveredPeers.collect { peer ->
                 maybeConnect(peer)
             }
         }
-        val scanOk = scanner.startScanning()
+        val scanOk = scanner.startScanning(scanMode = ScanSettings.SCAN_MODE_LOW_LATENCY)
 
         return serverReady || scanOk
     }
@@ -175,6 +214,10 @@ class BleConnectionManager(
 
         scanJob?.cancel()
         scanJob = null
+        advStateJob?.cancel()
+        advStateJob = null
+        scanStateJob?.cancel()
+        scanStateJob = null
         scanner.stopScanning()
         advertiser.stopAdvertising()
 
@@ -221,6 +264,7 @@ class BleConnectionManager(
             trimBackoffState()
         }
         if (!canAttemptConnection(address)) return
+        _linkEvents.tryEmit(LinkEvent.Failed(null, "Found BitChat peer $address (RSSI ${peer.rssi}), connecting…"))
         startCentralConnection(address, device)
     }
 
@@ -294,6 +338,11 @@ class BleConnectionManager(
             return
         }
 
+        // Brief settle delay avoids Android GATT status 133 / stale service cache
+        // right after ACL connection comes up.
+        delay(250L)
+        if (!isCurrentLink(link)) return
+
         val discovery = client.discoverServices()
         if (discovery !is GattOpResult.Success) {
             failLink(link, "Service discovery failed: ${describe(discovery)}")
@@ -307,18 +356,11 @@ class BleConnectionManager(
         }
 
         val mtuResult = client.requestMtu(targetMtu)
-        val mtu = when (mtuResult) {
+        val negotiatedMtu = when (mtuResult) {
             is GattOpResult.Success -> mtuResult.mtu ?: client.mtu
-            else -> client.mtu
+            else -> maxOf(client.mtu, BleLinkSession.MIN_HANDSHAKE_MTU)
         }
-        link.session.onMtuChanged(mtu)
-        if (mtu < BleLinkSession.MIN_HANDSHAKE_MTU) {
-            failLink(
-                link,
-                "Negotiated MTU $mtu is below required ${BleLinkSession.MIN_HANDSHAKE_MTU}"
-            )
-            return
-        }
+        link.session.onMtuChanged(negotiatedMtu)
         if (!isCurrentLink(link)) return
 
         val notifications = client.enableNotifications()

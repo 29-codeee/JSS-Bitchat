@@ -229,8 +229,11 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                 when (selectedTab) {
                     AppTab.MESSAGES -> ConversationListScreen(
                         conversations = conversations,
+                        peers = peers,
                         connectedPeerHexIds = connectedPeerHexIds,
-                        onSelectConversation = viewModel::openConversation
+                        onSelectConversation = viewModel::openConversation,
+                        onStartPeerChat = viewModel::openChatWithPeer,
+                        onGoToMesh = { viewModel.selectTab(AppTab.MESH) }
                     )
 
                     AppTab.ANNOUNCEMENTS -> AnnouncementsScreen(

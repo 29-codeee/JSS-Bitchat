@@ -30,10 +30,14 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PersonSearch
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.jss.bitchat.data.local.db.ConversationEntity
 import com.jss.bitchat.data.local.db.MessageEntity
+import com.jss.bitchat.data.local.db.PeerEntity
 import com.jss.bitchat.data.local.db.RelayHopItem
 import com.jss.bitchat.ui.components.CampusAvatar
 import com.jss.bitchat.ui.components.EmptyStateBox
@@ -77,95 +82,278 @@ private val relayJson = Json { ignoreUnknownKeys = true }
 @Composable
 fun ConversationListScreen(
     conversations: List<ConversationEntity>,
+    peers: List<PeerEntity>,
     connectedPeerHexIds: Set<String>,
-    onSelectConversation: (String) -> Unit
+    onSelectConversation: (String) -> Unit,
+    onStartPeerChat: (String) -> Unit,
+    onGoToMesh: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var unreadOnly by remember { mutableStateOf(false) }
+    var showFindPersonDialog by remember { mutableStateOf(false) }
 
     val filtered = remember(conversations, searchQuery, unreadOnly) {
         conversations.filter { conv ->
             val matchesFilter = !unreadOnly || conv.unread
             val matchesQuery = searchQuery.isBlank() ||
                 conv.title.contains(searchQuery, ignoreCase = true) ||
+                conv.roleLabel.contains(searchQuery, ignoreCase = true) ||
                 conv.lastMessagePreview.contains(searchQuery, ignoreCase = true)
             matchesFilter && matchesQuery
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("Search conversations...", color = CampusMuted) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = CampusMuted) },
-                singleLine = true,
-                shape = RoundedCornerShape(10.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = CampusSurface,
-                    unfocusedContainerColor = CampusSurface,
-                    focusedBorderColor = CampusGreen,
-                    unfocusedBorderColor = CampusBorder
-                )
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = !unreadOnly,
-                    onClick = { unreadOnly = false },
-                    label = { Text("All (${conversations.size})") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = CampusGreenSoft,
-                        selectedLabelColor = CampusGreenHighlight
-                    )
-                )
-                val unreadCount = conversations.count { it.unread }
-                FilterChip(
-                    selected = unreadOnly,
-                    onClick = { unreadOnly = true },
-                    label = { Text("Unread ($unreadCount)") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = CampusGreenSoft,
-                        selectedLabelColor = CampusGreenHighlight
-                    )
-                )
-            }
-        }
-
-        HorizontalDivider(color = CampusBorder)
-
-        if (filtered.isEmpty()) {
-            EmptyStateBox(
-                title = if (unreadOnly) "You're all caught up" else "No matching chats",
-                subtitle = "Start the BLE mesh in the Mesh tab to discover nearby classmates automatically."
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(vertical = 4.dp)
-            ) {
-                items(filtered, key = { it.id }) { conv ->
-                    val isBleLive = conv.peerHexId != null && conv.peerHexId in connectedPeerHexIds
-                    ConversationRow(
-                        conversation = conv,
-                        isBleLive = isBleLive,
-                        onClick = { onSelectConversation(conv.id) }
-                    )
-                    HorizontalDivider(
-                        color = CampusBorder.copy(alpha = 0.5f),
-                        modifier = Modifier.padding(start = 72.dp)
-                    )
-                }
+    val matchingPeers = remember(peers, conversations, searchQuery) {
+        if (searchQuery.isBlank()) emptyList()
+        else {
+            val existingHexes = conversations.mapNotNull { it.peerHexId }.toSet()
+            peers.filter { peer ->
+                peer.peerHexId != null &&
+                    peer.peerHexId !in existingHexes &&
+                    (peer.fullName.contains(searchQuery, ignoreCase = true) ||
+                        peer.roleLabel.contains(searchQuery, ignoreCase = true) ||
+                        peer.peerHexId.contains(searchQuery, ignoreCase = true))
             }
         }
     }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Search by person's name or chat...", color = CampusMuted) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = CampusMuted) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = CampusSurface,
+                        unfocusedContainerColor = CampusSurface,
+                        focusedBorderColor = CampusGreen,
+                        unfocusedBorderColor = CampusBorder
+                    )
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !unreadOnly,
+                        onClick = { unreadOnly = false },
+                        label = { Text("All (${conversations.size})") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CampusGreenSoft,
+                            selectedLabelColor = CampusGreenHighlight
+                        )
+                    )
+                    val unreadCount = conversations.count { it.unread }
+                    FilterChip(
+                        selected = unreadOnly,
+                        onClick = { unreadOnly = true },
+                        label = { Text("Unread ($unreadCount)") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CampusGreenSoft,
+                            selectedLabelColor = CampusGreenHighlight
+                        )
+                    )
+                }
+            }
+
+            HorizontalDivider(color = CampusBorder)
+
+            if (filtered.isEmpty() && matchingPeers.isEmpty()) {
+                EmptyStateBox(
+                    title = if (unreadOnly) "You're all caught up" else "No matching people or chats",
+                    subtitle = "Start BLE Mesh on both phones so nearby classmates' names appear automatically."
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 84.dp)
+                ) {
+                    if (matchingPeers.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "PEOPLE ON BLE MESH",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CampusGreen,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                        items(matchingPeers, key = { "peer-${it.id}" }) { peer ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { peer.peerHexId?.let(onStartPeerChat) }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                CampusAvatar(
+                                    initials = peer.initials,
+                                    colorToken = peer.avatarColor,
+                                    size = 42.dp,
+                                    showOnlineDot = peer.isBleConnected
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(peer.fullName, fontWeight = FontWeight.Bold, color = CampusInk)
+                                    Text(
+                                        text = "${peer.roleLabel} · ${peer.statusLabel}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CampusMuted
+                                    )
+                                }
+                                Button(
+                                    onClick = { peer.peerHexId?.let(onStartPeerChat) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = CampusGreen)
+                                ) {
+                                    Text("Chat")
+                                }
+                            }
+                            HorizontalDivider(color = CampusBorder.copy(alpha = 0.5f))
+                        }
+                    }
+
+                    items(filtered, key = { it.id }) { conv ->
+                        val isBleLive = conv.peerHexId != null && conv.peerHexId in connectedPeerHexIds
+                        ConversationRow(
+                            conversation = conv,
+                            isBleLive = isBleLive,
+                            onClick = { onSelectConversation(conv.id) }
+                        )
+                        HorizontalDivider(
+                            color = CampusBorder.copy(alpha = 0.5f),
+                            modifier = Modifier.padding(start = 72.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        FloatingActionButton(
+            onClick = { showFindPersonDialog = true },
+            containerColor = CampusGreen,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp)
+        ) {
+            Icon(Icons.Default.PersonSearch, contentDescription = "Find person by name")
+        }
+    }
+
+    if (showFindPersonDialog) {
+        FindPersonDialog(
+            peers = peers,
+            onDismiss = { showFindPersonDialog = false },
+            onSelectPeer = { peerHex ->
+                showFindPersonDialog = false
+                onStartPeerChat(peerHex)
+            },
+            onGoToMesh = {
+                showFindPersonDialog = false
+                onGoToMesh()
+            }
+        )
+    }
+}
+
+@Composable
+private fun FindPersonDialog(
+    peers: List<PeerEntity>,
+    onDismiss: () -> Unit,
+    onSelectPeer: (String) -> Unit,
+    onGoToMesh: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val matched = remember(peers, query) {
+        peers.filter { peer ->
+            peer.peerHexId != null && (
+                query.isBlank() ||
+                    peer.fullName.contains(query, ignoreCase = true) ||
+                    peer.roleLabel.contains(query, ignoreCase = true) ||
+                    peer.peerHexId.contains(query, ignoreCase = true)
+                )
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CampusSurface,
+        title = { Text("Find person on BLE mesh", color = CampusInk) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("Type a name (e.g. Sanjay)...", color = CampusMuted) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = CampusMuted) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CampusGreen,
+                        unfocusedBorderColor = CampusBorder
+                    )
+                )
+                if (matched.isEmpty()) {
+                    Text(
+                        text = if (peers.isEmpty()) {
+                            "No nearby BLE phones discovered yet. Open the Mesh tab on both phones and tap Start BLE Mesh."
+                        } else {
+                            "No discovered mesh peer matches \"$query\"."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CampusMuted
+                    )
+                    if (peers.isEmpty()) {
+                        TextButton(onClick = onGoToMesh) {
+                            Text("Open Mesh tab →", color = CampusGreenHighlight)
+                        }
+                    }
+                } else {
+                    matched.take(8).forEach { peer ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CampusSurfaceElevated)
+                                .clickable { peer.peerHexId?.let(onSelectPeer) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CampusAvatar(
+                                initials = peer.initials,
+                                colorToken = peer.avatarColor,
+                                size = 34.dp,
+                                showOnlineDot = peer.isBleConnected
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(peer.fullName, fontWeight = FontWeight.Bold, color = CampusInk)
+                                Text(
+                                    text = "${peer.roleLabel} · ${peer.statusLabel}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CampusMuted
+                                )
+                            }
+                            Text("Chat", color = CampusGreenHighlight, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = CampusMuted)
+            }
+        }
+    )
 }
 
 @Composable
