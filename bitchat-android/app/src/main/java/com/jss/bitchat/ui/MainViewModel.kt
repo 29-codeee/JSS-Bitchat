@@ -16,6 +16,7 @@ import com.jss.bitchat.data.local.db.FileTransferEntity
 import com.jss.bitchat.data.local.db.MessageEntity
 import com.jss.bitchat.data.local.db.PeerEntity
 import com.jss.bitchat.data.local.db.SharedNoteEntity
+import com.jss.bitchat.data.repository.ActionResult
 import com.jss.bitchat.data.repository.BitChatRepository
 import com.jss.bitchat.data.repository.MeshActivityItem
 import com.jss.bitchat.data.repository.PickedLocalFile
@@ -64,6 +65,8 @@ class MainViewModel @Inject constructor(
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toasts = _toasts.asSharedFlow()
 
+    val initialized: StateFlow<Boolean> = repository.initialized
+
     val selfProfile: StateFlow<PeerEntity?> = repository.selfProfile
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -106,6 +109,13 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    private fun emitResult(result: ActionResult) {
+        when (result) {
+            is ActionResult.Success -> _toasts.tryEmit(result.message)
+            is ActionResult.Error -> _toasts.tryEmit(result.message)
+        }
+    }
+
     fun selectTab(tab: AppTab) {
         _selectedTab.value = tab
         if (tab != AppTab.MESSAGES) {
@@ -137,39 +147,25 @@ class MainViewModel @Inject constructor(
     fun sendChatMessage(conversationId: String, text: String, attachmentUri: Uri? = null) {
         viewModelScope.launch {
             val picked = attachmentUri?.let { repository.inspectUri(it) }
-            val ok = repository.sendChatMessage(conversationId, text, picked)
-            if (ok) {
-                val running = _meshUiState.value is MeshUiState.Running
-                _toasts.tryEmit(
-                    if (running) "Sent over Bluetooth LE mesh" else "Saved locally (start Mesh to sync over BLE)"
-                )
-            }
+            emitResult(repository.sendChatMessage(conversationId, text, picked))
         }
     }
 
     fun postAnnouncement(tag: String, title: String, body: String) {
         viewModelScope.launch {
-            val ok = repository.postAnnouncement(tag, title, body)
-            if (ok) {
-                val running = _meshUiState.value is MeshUiState.Running
-                _toasts.tryEmit(
-                    if (running) "Announcement broadcast across campus mesh" else "Announcement saved offline"
-                )
-            }
+            emitResult(repository.postAnnouncement(tag, title, body))
         }
     }
 
     fun shareNote(category: String, title: String, description: String, fileUri: Uri?) {
         viewModelScope.launch {
             val picked = fileUri?.let { repository.inspectUri(it) }
-            val ok = repository.shareNote(category, title, description, picked)
-            if (ok) {
-                val running = _meshUiState.value is MeshUiState.Running
-                _toasts.tryEmit(
-                    if (running) "Study note shared across campus mesh" else "Study note saved for offline reading"
-                )
-            }
+            emitResult(repository.shareNote(category, title, description, picked))
         }
+    }
+
+    fun openLocalFile(localFilePath: String?, mimeType: String?) {
+        emitResult(repository.openLocalFile(localFilePath, mimeType))
     }
 
     fun inspectPickedUris(uris: List<Uri>): List<PickedLocalFile> =
@@ -177,19 +173,13 @@ class MainViewModel @Inject constructor(
 
     fun sendFiles(peerId: String, files: List<PickedLocalFile>) {
         viewModelScope.launch {
-            val ok = repository.sendFilesToPeer(peerId, files)
-            if (ok) {
-                _toasts.tryEmit("Transfer started (${files.size} file${if (files.size == 1) "" else "s"})")
-            } else {
-                _toasts.tryEmit("Select a peer and at least one file")
-            }
+            emitResult(repository.sendFilesToPeer(peerId, files))
         }
     }
 
     fun respondToTransfer(transferId: String, accept: Boolean) {
         viewModelScope.launch {
-            repository.respondToIncomingTransfer(transferId, accept)
-            _toasts.tryEmit(if (accept) "Accepted incoming file transfer" else "Transfer declined")
+            emitResult(repository.respondToIncomingTransfer(transferId, accept))
         }
     }
 
@@ -202,8 +192,7 @@ class MainViewModel @Inject constructor(
 
     fun updateSelfProfile(fullName: String, roleLabel: String, campus: String) {
         viewModelScope.launch {
-            repository.updateSelfProfile(fullName, roleLabel, campus)
-            _toasts.tryEmit("Profile updated")
+            emitResult(repository.updateSelfProfile(fullName, roleLabel, campus))
         }
     }
 

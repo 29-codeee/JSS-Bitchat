@@ -119,6 +119,21 @@ interface BitChatDao {
     @Query("UPDATE messages SET deliveryStatus = :status WHERE packetId = :packetId")
     suspend fun updateMessageDeliveryStatus(packetId: String, status: String)
 
+    @Query("UPDATE messages SET packetId = :newPacketId, deliveryStatus = :status WHERE id = :id")
+    suspend fun updateMessagePacketAndStatus(id: Long, newPacketId: String, status: String)
+
+    @Query(
+        """
+        SELECT * FROM messages
+        WHERE conversationId = :conversationId
+          AND senderId = 'me'
+          AND deliveryStatus = 'queued'
+          AND entryType = 'message'
+        ORDER BY createdAt ASC, id ASC
+        """
+    )
+    suspend fun getQueuedOutgoingMessages(conversationId: String): List<MessageEntity>
+
     // -------------------------------------------------------------------------
     // Announcements
     // -------------------------------------------------------------------------

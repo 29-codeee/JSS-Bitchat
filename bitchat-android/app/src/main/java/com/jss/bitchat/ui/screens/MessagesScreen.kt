@@ -261,7 +261,8 @@ fun ChatThreadScreen(
     messages: List<MessageEntity>,
     isBleLive: Boolean,
     onBack: () -> Unit,
-    onSendMessage: (String, Uri?) -> Unit
+    onSendMessage: (String, Uri?) -> Unit,
+    onOpenAttachment: (String?) -> Unit = {}
 ) {
     var draftText by remember { mutableStateOf("") }
     var showDetailsDialog by remember { mutableStateOf(false) }
@@ -361,7 +362,11 @@ fun ChatThreadScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(messages, key = { it.id }) { msg ->
-                MessageItemView(message = msg, conversation = conversation)
+                MessageItemView(
+                    message = msg,
+                    conversation = conversation,
+                    onOpenAttachment = onOpenAttachment
+                )
             }
         }
 
@@ -436,7 +441,11 @@ fun ChatThreadScreen(
 }
 
 @Composable
-private fun MessageItemView(message: MessageEntity, conversation: ConversationEntity) {
+private fun MessageItemView(
+    message: MessageEntity,
+    conversation: ConversationEntity,
+    onOpenAttachment: (String?) -> Unit
+) {
     when (message.entryType) {
         "day_divider" -> {
             Row(
@@ -527,6 +536,9 @@ private fun MessageItemView(message: MessageEntity, conversation: ConversationEn
                     ) {
                         if (message.hasAttachment && !message.attachmentName.isNullOrBlank()) {
                             Row(
+                                modifier = Modifier.clickable(enabled = !message.attachmentLocalPath.isNullOrBlank()) {
+                                    onOpenAttachment(message.attachmentLocalPath)
+                                },
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {

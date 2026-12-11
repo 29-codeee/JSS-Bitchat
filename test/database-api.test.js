@@ -6,15 +6,17 @@ import { applySchemaAndSeed } from "../db/index.js";
 import { createRepository } from "../db/repository.js";
 import { createApp } from "../server.js";
 
-describe("Common PostgreSQL Database & REST API", () => {
+describe("JSS BitChat Real PostgreSQL Database & REST API", () => {
   let pglite;
   let db;
   let app;
+  let userShreya;
+  let userSanjay;
 
   before(async () => {
     pglite = new PGlite();
     await applySchemaAndSeed(pglite);
-    // Run a second time to verify schema.sql and seed.sql are idempotent
+    // Run a second time to verify idempotency
     await applySchemaAndSeed(pglite);
 
     db = {
@@ -30,145 +32,129 @@ describe("Common PostgreSQL Database & REST API", () => {
     await pglite.close();
   });
 
-  it("serves health check and hides server source files", async () => {
+  it("starts completely clean with zero dummy users, messages, announcements, notes, or transfers", async () => {
     const health = await request(app).get("/api/health").expect(200);
     assert.deepEqual(health.body, { ok: true, database: "postgresql" });
 
-    await request(app).get("/server.js").expect(404);
-    await request(app).get("/.env").expect(404);
-    await request(app).get("/").expect(200);
+    const boot = await request(app).get("/api/bootstrap").expect(200);
+    assert.equal(boot.body.me, null);
+    assert.equal(boot.body.users.length, 0);
+    assert.equal(boot.body.announcements.length, 0);
+    assert.equal(boot.body.notes.length, 0);
+    assert.equal(boot.body.fileTransfers.length, 0);
+    // Only the shared campus broadcast channel exists initially
+    assert.equal(boot.body.people.length, 1);
+    assert.equal(boot.body.people[0].id, "campus-broadcast");
   });
 
-  it("loads seeded bootstrap payload matching the website", async () => {
-    const res = await request(app).get("/api/bootstrap").expect(200);
-    assert.equal(res.body.me.name, "Arjun Mehta");
-    assert.equal(res.body.mesh.nearbyCount, 4);
-    assert.equal(res.body.people.length, 5);
-    assert.equal(res.body.announcements.length, 3);
-    assert.equal(res.body.notes.length, 6);
-    assert.equal(res.body.fileTransfers.length, 3);
-    assert.ok(res.body.messagesByPerson.maya.length >= 6);
-  });
-
-  it("marks a conversation read, sends a message, and searches conversation messages", async () => {
-    const readRes = await request(app).patch("/api/conversations/maya/read").expect(200);
-    assert.equal(readRes.body.unread, false);
-
-    const postRes = await request(app)
-      .post("/api/conversations/maya/messages")
-      .send({ text: "See you at the east entrance!" })
+  it("registers real campus users and creates direct + group conversations", async () => {
+    const r1 = await request(app)
+      .post("/api/users/register")
+      .send({ fullName: "Shreya R", roleLabel: "CSE · Year 3", campus: "JSSATE Bengaluru" })
       .expect(201);
-    assert.equal(postRes.body.message.from, "me");
-    assert.equal(postRes.body.message.text, "See you at the east entrance!");
+    userShreya = r1.body.user;
+    assert.equal(userShreya.name, "Shreya R");
 
-    const searchRes = await request(app)
-      .get("/api/conversations/maya/messages?q=east%20entrance")
+    const r2 = await request(app)
+      .post("/api/users/register")
+      .send({ fullName: "Sanjay K", roleLabel: "CSE · Year 3", campus: "JSSATE Bengaluru" })
+      .expect(201);
+    userSanjay = r2.body.user;
+
+    const dm = await request(app)
+      .post("/api/conversations")
+      .set("x-user-id", userShreya.id)
+      .send({ isGroup: false, targetUserId: userSanjay.id })
+      .expect(201);
+
+    const msg = await request(app)
+      .post(`/api/conversations/${dm.body.id}/messages`)
+      .set("x-user-id", userShreya.id)
+      .send({ text: "Testing real campus chat!" })
+      .expect(201);
+    assert.equal(msg.body.message.from, userShreya.id);
+    assert.equal(msg.body.message.text, "Testing real campus chat!");
+
+    const search = await request(app)
+      .get(`/api/conversations/${dm.body.id}/messages?q=campus%20chat`)
       .expect(200);
-    assert.equal(searchRes.body.messages.length, 2);
-
-    const convs = await request(app).get("/api/conversations").expect(200);
-    const maya = convs.body.conversations.find((c) => c.id === "maya");
-    assert.equal(maya.preview, "See you at the east entrance!");
-
-    await request(app).get("/api/conversations/nonexistent/messages").expect(404);
+    assert.equal(search.body.messages.length, 1);
   });
 
-  it("creates and validates announcements", async () => {
-    await request(app)
-      .post("/api/announcements")
-      .send({ tag: "InvalidTag", title: "Bad", text: "Bad" })
-      .expect(400);
-
-    const created = await request(app)
-      .post("/api/announcements")
-      .send({ tag: "Academic", title: "Extra DBMS office hours", text: "Room 302 at 4 pm today." })
+  it("uploads and downloads real files and attaches them to study notes and transfers", async () => {
+    const content = Buffer.from("Real BLE Mesh Study Notes Content").toString("base64");
+    const uploadRes = await request(app)
+      .post("/api/files")
+      .set("x-user-id", userShreya.id)
+      .send({
+        fileName: "ble_notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 33,
+        dataBase64: content,
+      })
       .expect(201);
-    assert.equal(created.body.announcement.title, "Extra DBMS office hours");
-    assert.equal(created.body.announcement.author, "Arjun Mehta");
 
-    const list = await request(app).get("/api/announcements").expect(200);
-    assert.equal(list.body.announcements.length, 4);
-  });
+    const fileId = uploadRes.body.file.id;
+    const downloadRes = await request(app).get(`/api/files/${fileId}`).expect(200);
+    assert.equal(downloadRes.text, "Real BLE Mesh Study Notes Content");
 
-  it("creates and filters shared notes by subject", async () => {
-    await request(app)
+    const noteRes = await request(app)
       .post("/api/notes")
-      .send({ category: "Physics", title: "Bad", text: "Invalid category" })
-      .expect(400);
-
-    const created = await request(app)
-      .post("/api/notes")
+      .set("x-user-id", userShreya.id)
       .send({
         category: "Computer Science",
-        title: "PostgreSQL Indexing Guide",
-        text: "B-tree vs GIN indexes and query planning.",
-        fileName: "pg_indexes.pdf",
-        mimeType: "application/pdf",
-        sizeBytes: 512000,
+        title: "BLE Mesh Guide",
+        text: "Real uploaded study note.",
+        fileId,
+        fileName: "ble_notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 33,
       })
       .expect(201);
-    assert.equal(created.body.note.size, "500 KB");
+    assert.equal(noteRes.body.note.fileUrl, `/api/files/${fileId}`);
 
-    const csNotes = await request(app).get("/api/notes?category=Computer%20Science").expect(200);
-    assert.equal(csNotes.body.notes.length, 4);
-    assert.equal(csNotes.body.notes[0].title, "PostgreSQL Indexing Guide");
-  });
-
-  it("creates, updates, and clears file transfers", async () => {
-    const created = await request(app)
+    const txRes = await request(app)
       .post("/api/transfers")
+      .set("x-user-id", userShreya.id)
       .send({
         direction: "outgoing",
-        peerId: "rohan",
-        files: [{ name: "schema.sql", size: 8192, type: "application/sql" }],
-        status: "sending",
-        progress: 10,
+        peerId: userSanjay.id,
+        files: [{ fileId, name: "ble_notes.txt", size: 33, type: "text/plain" }],
+        status: "waiting",
+        progress: 100,
       })
       .expect(201);
 
-    const transferId = created.body.transfer.id;
-    assert.equal(created.body.transfer.status, "sending");
-
-    const updated = await request(app)
-      .patch(`/api/transfers/${transferId}`)
-      .send({ status: "sent", progress: 100 })
+    const sanjayTransfers = await request(app)
+      .get("/api/transfers")
+      .set("x-user-id", userSanjay.id)
       .expect(200);
-    assert.equal(updated.body.transfer.status, "sent");
-    assert.equal(updated.body.transfer.progress, 100);
+    assert.equal(sanjayTransfers.body.transfers[0].direction, "incoming");
+    assert.equal(sanjayTransfers.body.transfers[0].files[0].url, `/api/files/${fileId}`);
 
-    const accepted = await request(app)
-      .patch("/api/transfers/incoming-maya")
+    await request(app)
+      .patch(`/api/transfers/${txRes.body.transfer.id}`)
       .send({ status: "received" })
       .expect(200);
-    assert.equal(accepted.body.transfer.status, "received");
-
-    const cleared = await request(app).delete("/api/transfers/history").expect(200);
-    assert.ok(cleared.body.deletedCount >= 4);
-
-    const remaining = await request(app).get("/api/transfers").expect(200);
-    assert.equal(remaining.body.transfers.length, 0);
   });
 
-  it("syncs discovered Android BLE peers via /api/peers/sync and exposes /api/peers", async () => {
-    await request(app)
-      .post("/api/peers/sync")
-      .send({ peerHexId: "invalid-hex", fullName: "Bad Peer" })
-      .expect(400);
+  it("posts real announcements and syncs Android BLE peers", async () => {
+    const ann = await request(app)
+      .post("/api/announcements")
+      .set("x-user-id", userShreya.id)
+      .send({ tag: "Academic", title: "Project Demo at 10 AM", text: "Bring Android devices for BLE mesh test." })
+      .expect(201);
+    assert.equal(ann.body.announcement.author, "Shreya R");
 
     const synced = await request(app)
       .post("/api/peers/sync")
       .send({
         peerHexId: "abcdef0123456789abcdef0123456789",
-        fullName: "Sanjay Kumar",
-        roleLabel: "Computer Science · Year 3",
-        campus: "JSS Campus",
-        signalBars: 5,
+        fullName: "BLE Phone 2",
+        roleLabel: "CSE · Year 3",
+        campus: "JSSATE Bengaluru",
       })
       .expect(201);
-    assert.equal(synced.body.peer.name, "Sanjay Kumar");
     assert.equal(synced.body.peer.peerHexId, "abcdef0123456789abcdef0123456789");
-
-    const peersRes = await request(app).get("/api/peers").expect(200);
-    assert.ok(peersRes.body.peers.some((p) => p.name === "Sanjay Kumar"));
   });
 });

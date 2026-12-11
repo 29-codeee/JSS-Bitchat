@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +47,7 @@ import com.jss.bitchat.ui.screens.ConversationListScreen
 import com.jss.bitchat.ui.screens.FilesScreen
 import com.jss.bitchat.ui.screens.MeshDashboardScreen
 import com.jss.bitchat.ui.screens.NotesScreen
+import com.jss.bitchat.ui.screens.OnboardingScreen
 import com.jss.bitchat.ui.theme.CampusBg
 import com.jss.bitchat.ui.theme.CampusBorder
 import com.jss.bitchat.ui.theme.CampusGreen
@@ -57,10 +59,27 @@ import com.jss.bitchat.ui.theme.CampusSurface
 
 @Composable
 fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
+    val initialized by viewModel.initialized.collectAsStateWithLifecycle()
+    val selfProfile by viewModel.selfProfile.collectAsStateWithLifecycle()
+
+    if (!initialized) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(color = CampusGreen)
+        }
+        return
+    }
+
+    if (selfProfile == null) {
+        OnboardingScreen(onComplete = viewModel::updateSelfProfile)
+        return
+    }
+
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val activeConversationId by viewModel.activeConversationId.collectAsStateWithLifecycle()
     val meshState by viewModel.meshUiState.collectAsStateWithLifecycle()
-    val selfProfile by viewModel.selfProfile.collectAsStateWithLifecycle()
     val peers by viewModel.peers.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val activeMessages by viewModel.activeMessages.collectAsStateWithLifecycle()
@@ -114,7 +133,7 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                                         color = CampusInk
                                     )
                                     Text(
-                                        text = "${selfProfile?.campus ?: "JSS Campus"} / ${selectedTab.label}",
+                                        text = "${selfProfile?.campus ?: "JSSATE Bengaluru"} / ${selectedTab.label}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = CampusMuted
                                     )
@@ -201,6 +220,9 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                     onBack = viewModel::closeConversation,
                     onSendMessage = { text, uri ->
                         viewModel.sendChatMessage(activeConversation.id, text, uri)
+                    },
+                    onOpenAttachment = { path ->
+                        viewModel.openLocalFile(path, null)
                     }
                 )
             } else {
@@ -220,7 +242,11 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                         notes = notes,
                         onShareNote = viewModel::shareNote,
                         onNoteClicked = { note ->
-                            viewModel.showToast("\"${note.title}\" (${note.sizeLabel}) is ready offline")
+                            if (!note.localFilePath.isNullOrBlank()) {
+                                viewModel.openLocalFile(note.localFilePath, note.mimeType)
+                            } else {
+                                viewModel.showToast("\"${note.title}\" saved offline (${note.sizeLabel})")
+                            }
                         }
                     )
 
@@ -230,7 +256,9 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                         onInspectUris = viewModel::inspectPickedUris,
                         onSendFiles = viewModel::sendFiles,
                         onRespondTransfer = viewModel::respondToTransfer,
-                        onClearHistory = viewModel::clearCompletedTransfers
+                        onClearHistory = viewModel::clearCompletedTransfers,
+                        onOpenTransferFile = { path -> viewModel.openLocalFile(path, null) },
+                        onGoToMesh = { viewModel.selectTab(AppTab.MESH) }
                     )
 
                     AppTab.MESH -> MeshDashboardScreen(

@@ -75,7 +75,9 @@ fun FilesScreen(
     onInspectUris: (List<Uri>) -> List<PickedLocalFile>,
     onSendFiles: (peerId: String, files: List<PickedLocalFile>) -> Unit,
     onRespondTransfer: (transferId: String, accept: Boolean) -> Unit,
-    onClearHistory: () -> Unit
+    onClearHistory: () -> Unit,
+    onOpenTransferFile: (String?) -> Unit,
+    onGoToMesh: () -> Unit
 ) {
     var shareMode by remember { mutableStateOf("send") }
     var selectedFiles by remember { mutableStateOf<List<PickedLocalFile>>(emptyList()) }
@@ -256,14 +258,20 @@ fun FilesScreen(
                         color = CampusInk
                     )
 
-                    if (peers.isEmpty()) {
+                    if (peers.none { it.isBleConnected }) {
                         Text(
-                            text = "No peers discovered yet. Start the BLE mesh to discover nearby phones.",
+                            text = "No Bluetooth LE peers connected right now. Turn on BLE Mesh on both phones first.",
                             style = MaterialTheme.typography.bodySmall,
                             color = CampusMuted
                         )
+                        OutlinedButton(
+                            onClick = onGoToMesh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Open Mesh tab to connect peers", color = CampusGreenHighlight)
+                        }
                     } else {
-                        peers.forEach { peer ->
+                        peers.filter { it.isBleConnected }.forEach { peer ->
                             val isSelected = selectedPeerId == peer.id
                             Row(
                                 modifier = Modifier
@@ -395,7 +403,8 @@ fun FilesScreen(
                     TransferCard(
                         transfer = transfer,
                         onAccept = {},
-                        onDecline = {}
+                        onDecline = {},
+                        onOpenFile = { onOpenTransferFile(transfer.localFilePath) }
                     )
                 }
             }
@@ -462,7 +471,8 @@ private fun ShareModeCard(
 private fun TransferCard(
     transfer: FileTransferEntity,
     onAccept: () -> Unit,
-    onDecline: () -> Unit
+    onDecline: () -> Unit,
+    onOpenFile: () -> Unit = {}
 ) {
     val files = remember(transfer.filesJson) {
         runCatching { filesJsonCodec.decodeFromString<List<TransferFileItem>>(transfer.filesJson) }
@@ -576,6 +586,10 @@ private fun TransferCard(
                     ) {
                         Text("Accept")
                     }
+                }
+            } else if ((transfer.status == "received" || transfer.status == "sent") && !transfer.localFilePath.isNullOrBlank()) {
+                TextButton(onClick = onOpenFile) {
+                    Text("Open file", color = CampusGreenHighlight)
                 }
             }
         }

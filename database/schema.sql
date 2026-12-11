@@ -1,10 +1,10 @@
--- PostgreSQL schema for Common (Campus, connected)
--- Compatible with PostgreSQL 14+
+-- PostgreSQL schema for JSS BitChat (Campus, connected)
+-- Compatible with PostgreSQL 14+ and embedded PGlite
 
 BEGIN;
 
 -- ============================================================================
--- 1. Users & Campus Mesh Peers
+-- 1. Real Users & Campus Mesh Peers
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS users (
     id              TEXT PRIMARY KEY,
@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
     initials        VARCHAR(4) NOT NULL,
     avatar_color    TEXT NOT NULL DEFAULT 'avatar-me',
     role_label      TEXT NOT NULL,
-    campus          TEXT NOT NULL DEFAULT 'Northfield College',
+    campus          TEXT NOT NULL DEFAULT 'JSSATE Bengaluru',
     status_label    TEXT NOT NULL DEFAULT 'Active now',
     is_self         BOOLEAN NOT NULL DEFAULT FALSE,
     is_nearby       BOOLEAN NOT NULL DEFAULT TRUE,
@@ -22,13 +22,21 @@ CREATE TABLE IF NOT EXISTS users (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Ensure at most one local "self" profile exists
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_self
-    ON users (is_self)
-    WHERE is_self = TRUE;
+-- ============================================================================
+-- 2. Uploaded Files (Stored in PostgreSQL for real offline/cloud persistence)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS uploaded_files (
+    id              TEXT PRIMARY KEY,
+    file_name       TEXT NOT NULL,
+    mime_type       TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes      BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+    data_base64     TEXT NOT NULL,
+    uploaded_by     TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 -- ============================================================================
--- 2. Conversations (1-to-1 and Group Chats) & Mesh Relay Paths
+-- 3. Conversations (1-to-1 and Group Chats) & Mesh Relay Paths
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS conversations (
     id                  TEXT PRIMARY KEY,
@@ -38,11 +46,11 @@ CREATE TABLE IF NOT EXISTS conversations (
     role_label          TEXT NOT NULL,
     status_label        TEXT NOT NULL DEFAULT 'Active now',
     is_group            BOOLEAN NOT NULL DEFAULT FALSE,
-    member_count        INTEGER NOT NULL DEFAULT 2 CHECK (member_count >= 1),
+    member_count        INTEGER NOT NULL DEFAULT 1 CHECK (member_count >= 1),
     unread              BOOLEAN NOT NULL DEFAULT FALSE,
     last_message_preview TEXT NOT NULL DEFAULT '',
-    display_time        TEXT NOT NULL DEFAULT 'Just now',
-    relay_summary       TEXT NOT NULL DEFAULT 'Messages travel via Maya Iyer · 1 relay hop',
+    display_time        TEXT NOT NULL DEFAULT '',
+    relay_summary       TEXT NOT NULL DEFAULT 'Direct campus mesh link',
     last_activity_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -69,13 +77,14 @@ CREATE TABLE IF NOT EXISTS conversation_relay_hops (
 );
 
 -- ============================================================================
--- 3. Messages & Message Attachments
+-- 4. Messages & Message Attachments
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS messages (
     id                  BIGSERIAL PRIMARY KEY,
     packet_id           UUID NOT NULL DEFAULT gen_random_uuid(),
     conversation_id     TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     sender_id           TEXT REFERENCES users(id) ON DELETE SET NULL,
+    sender_name         TEXT,
     entry_type          TEXT NOT NULL DEFAULT 'message'
                             CHECK (entry_type IN ('message', 'relay_notice', 'day_divider')),
     body                TEXT,
@@ -95,6 +104,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
 CREATE TABLE IF NOT EXISTS message_attachments (
     id                  BIGSERIAL PRIMARY KEY,
     message_id          BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    file_id             TEXT REFERENCES uploaded_files(id) ON DELETE SET NULL,
     file_name           TEXT NOT NULL,
     file_badge          VARCHAR(8) NOT NULL DEFAULT 'FILE',
     badge_color         TEXT,
@@ -109,7 +119,7 @@ CREATE INDEX IF NOT EXISTS idx_message_attachments_message
     ON message_attachments (message_id);
 
 -- ============================================================================
--- 4. Campus Announcements
+-- 5. Campus Announcements
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS announcements (
     id                  BIGSERIAL PRIMARY KEY,
@@ -129,7 +139,7 @@ CREATE INDEX IF NOT EXISTS idx_announcements_created
     ON announcements (featured DESC, created_at DESC, id DESC);
 
 -- ============================================================================
--- 5. Shared Study Notes
+-- 6. Shared Study Notes
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS shared_notes (
     id                  BIGSERIAL PRIMARY KEY,
@@ -141,6 +151,7 @@ CREATE TABLE IF NOT EXISTS shared_notes (
     author_name         TEXT NOT NULL,
     author_initials     VARCHAR(4) NOT NULL,
     author_color        TEXT NOT NULL DEFAULT 'avatar-me',
+    file_id             TEXT REFERENCES uploaded_files(id) ON DELETE SET NULL,
     file_name           TEXT,
     mime_type           TEXT,
     size_bytes          BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
@@ -154,11 +165,12 @@ CREATE INDEX IF NOT EXISTS idx_shared_notes_category_created
     ON shared_notes (category, created_at DESC, id DESC);
 
 -- ============================================================================
--- 6. Peer-to-Peer File Transfers
+-- 7. Peer-to-Peer File Transfers
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS file_transfers (
     id                  TEXT PRIMARY KEY,
     direction           TEXT NOT NULL CHECK (direction IN ('incoming', 'outgoing')),
+    sender_id           TEXT REFERENCES users(id) ON DELETE SET NULL,
     peer_id             TEXT REFERENCES users(id) ON DELETE SET NULL,
     peer_name           TEXT NOT NULL,
     peer_initials       VARCHAR(4) NOT NULL,
@@ -176,6 +188,7 @@ CREATE INDEX IF NOT EXISTS idx_file_transfers_status_created
 CREATE TABLE IF NOT EXISTS transfer_files (
     id                  BIGSERIAL PRIMARY KEY,
     transfer_id         TEXT NOT NULL REFERENCES file_transfers(id) ON DELETE CASCADE,
+    file_id             TEXT REFERENCES uploaded_files(id) ON DELETE SET NULL,
     file_name           TEXT NOT NULL,
     size_bytes          BIGINT NOT NULL CHECK (size_bytes >= 0),
     mime_type           TEXT NOT NULL DEFAULT 'application/octet-stream'
@@ -185,7 +198,7 @@ CREATE INDEX IF NOT EXISTS idx_transfer_files_transfer_id
     ON transfer_files (transfer_id);
 
 -- ============================================================================
--- 7. Triggers & Convenience Views
+-- 8. Triggers & Convenience Views
 -- ============================================================================
 CREATE OR REPLACE FUNCTION set_updated_at()
 RETURNS TRIGGER AS $$
@@ -209,28 +222,8 @@ CREATE TRIGGER trg_file_transfers_updated_at
 
 CREATE OR REPLACE VIEW v_mesh_status AS
 SELECT
-    COUNT(*) FILTER (WHERE is_self = FALSE AND is_nearby = TRUE) AS nearby_peer_count,
-    COALESCE(ROUND(AVG(signal_bars) FILTER (WHERE is_self = FALSE AND is_nearby = TRUE))::INT, 0) AS avg_signal_bars
+    COUNT(*) FILTER (WHERE is_nearby = TRUE) AS nearby_peer_count,
+    COALESCE(ROUND(AVG(signal_bars) FILTER (WHERE is_nearby = TRUE))::INT, 0) AS avg_signal_bars
 FROM users;
-
-CREATE OR REPLACE VIEW v_conversation_overview AS
-SELECT
-    c.id,
-    c.title,
-    c.initials,
-    c.avatar_color,
-    c.role_label,
-    c.status_label,
-    c.is_group,
-    c.member_count,
-    c.unread,
-    c.last_message_preview,
-    c.display_time,
-    c.relay_summary,
-    c.last_activity_at,
-    COUNT(m.id) FILTER (WHERE m.entry_type = 'message') AS total_messages
-FROM conversations c
-LEFT JOIN messages m ON m.conversation_id = c.id
-GROUP BY c.id;
 
 COMMIT;

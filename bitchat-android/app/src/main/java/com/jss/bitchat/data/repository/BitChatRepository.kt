@@ -1,9 +1,11 @@
 package com.jss.bitchat.data.repository
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import androidx.core.content.FileProvider
 import com.jss.bitchat.core.mesh.LinkEvent
 import com.jss.bitchat.core.mesh.MeshEvent
 import com.jss.bitchat.core.mesh.PeerId
@@ -12,7 +14,7 @@ import com.jss.bitchat.core.protocol.MeshAppPayloadCodec
 import com.jss.bitchat.core.protocol.ProtocolLimits
 import com.jss.bitchat.data.local.db.AnnouncementEntity
 import com.jss.bitchat.data.local.db.BitChatDao
-import com.jss.bitchat.data.local.db.BitChatSeedData
+import com.jss.bitchat.data.local.db.BitChatInitialData
 import com.jss.bitchat.data.local.db.ConversationEntity
 import com.jss.bitchat.data.local.db.FileTransferEntity
 import com.jss.bitchat.data.local.db.MessageEntity
@@ -66,14 +68,20 @@ data class PickedLocalFile(
     val rawBytes: ByteArray? = null
 )
 
+sealed interface ActionResult {
+    data class Success(val message: String) : ActionResult
+    data class Error(val message: String) : ActionResult
+}
+
 /**
- * Single source of truth integrating:
- * 1. The Bluetooth LE Mesh networking engine ([MeshSessionController])
- * 2. On-device offline persistence ([BitChatDao] / Room SQLite)
- * 3. Local file storage for shared notes and peer-to-peer file transfers
+ * Real offline-first repository bridging:
+ * 1. Bluetooth LE Mesh networking ([MeshSessionController])
+ * 2. On-device Room SQLite persistence ([BitChatDao])
+ * 3. Device local file storage & Android FileProvider
  *
- * Strictly obeys the integration contract: neither BLE code nor Compose UI
- * talks directly to the other or to Room.
+ * Contains zero hardcoded dummy users, messages, announcements, notes, or transfers.
+ * Supports store-and-forward: messages queued while offline automatically flush
+ * when the destination BLE peer connects.
  */
 @Singleton
 class BitChatRepository @Inject constructor(
@@ -82,17 +90,18 @@ class BitChatRepository @Inject constructor(
     private val session: MeshSessionController
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val seedMutex = Mutex()
+    private val initMutex = Mutex()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
+    private val _initialized = MutableStateFlow(false)
+    val initialized: StateFlow<Boolean> = _initialized.asStateFlow()
+
     private val _meshActivity = MutableStateFlow<List<MeshActivityItem>>(emptyList())
     val meshActivity: StateFlow<List<MeshActivityItem>> = _meshActivity.asStateFlow()
 
-    // In-memory staging for outgoing file offers awaiting peer acceptance,
-    // and incoming chunks awaiting reassembly into local storage.
     private data class OutgoingPendingFile(
         val destination: PeerId,
         val fileName: String,
@@ -128,27 +137,29 @@ class BitChatRepository @Inject constructor(
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         dao.observeMessages(conversationId)
 
-    suspend fun ensureInitialized() = seedMutex.withLock {
+    suspend fun ensureInitialized() = initMutex.withLock {
         val localPeerId = session.getOrCreateLocalPeerId()
-        BitChatSeedData.seedIfEmpty(dao, localPeerId.value)
-        // Always ensure self user carries the real installation PeerId.
+        BitChatInitialData.ensureCampusBroadcastChannel(dao)
         val self = dao.getSelfUser()
         if (self != null && self.peerHexId != localPeerId.value) {
             dao.upsertPeer(self.copy(peerHexId = localPeerId.value))
         }
+        _initialized.value = true
     }
 
     // -------------------------------------------------------------------------
-    // Outbound Actions (UI -> Room + BLE Mesh)
+    // Outbound Real Actions (UI -> Room + Real BLE Mesh)
     // -------------------------------------------------------------------------
 
-    suspend fun updateSelfProfile(fullName: String, roleLabel: String, campus: String) {
+    suspend fun updateSelfProfile(fullName: String, roleLabel: String, campus: String): ActionResult {
         ensureInitialized()
-        val cleanName = fullName.trim().ifEmpty { "Campus Student" }
+        val cleanName = fullName.trim()
+        if (cleanName.isEmpty()) return ActionResult.Error("Please enter your name")
         val cleanRole = roleLabel.trim().ifEmpty { "Student" }
-        val cleanCampus = campus.trim().ifEmpty { "JSS Campus" }
+        val cleanCampus = campus.trim().ifEmpty { "JSSATE Bengaluru" }
         val initials = computeInitials(cleanName)
         val localPeer = session.getOrCreateLocalPeerId()
+
         val existing = dao.getSelfUser()
         val updated = (existing ?: PeerEntity(
             id = "me",
@@ -158,8 +169,11 @@ class BitChatRepository @Inject constructor(
             avatarColor = "avatar-me",
             roleLabel = cleanRole,
             campus = cleanCampus,
+            statusLabel = "Active now",
             isSelf = true,
-            isNearby = true
+            isNearby = true,
+            isBleConnected = false,
+            signalBars = 5
         )).copy(
             peerHexId = localPeer.value,
             fullName = cleanName,
@@ -169,6 +183,7 @@ class BitChatRepository @Inject constructor(
         )
         dao.upsertPeer(updated)
         broadcastOwnProfile()
+        return ActionResult.Success("Profile saved")
     }
 
     suspend fun markConversationRead(conversationId: String) {
@@ -198,7 +213,7 @@ class BitChatRepository @Inject constructor(
                 initials = initials,
                 avatarColor = color,
                 roleLabel = role,
-                statusLabel = if (existingPeer?.isBleConnected == true) "BLE Connected" else "Active now",
+                statusLabel = if (existingPeer?.isBleConnected == true) "BLE Connected" else "Offline",
                 isGroup = false,
                 memberCount = 2,
                 unread = false,
@@ -221,27 +236,32 @@ class BitChatRepository @Inject constructor(
         conversationId: String,
         text: String,
         attachment: PickedLocalFile? = null
-    ): Boolean {
+    ): ActionResult {
         ensureInitialized()
         val trimmed = text.trim()
-        if (trimmed.isEmpty() && attachment == null) return false
+        if (trimmed.isEmpty() && attachment == null) {
+            return ActionResult.Error("Write a message or attach a file")
+        }
 
-        val conv = dao.getConversationById(conversationId) ?: return false
+        val conv = dao.getConversationById(conversationId)
+            ?: return ActionResult.Error("Conversation not found")
         val self = dao.getSelfUser()
+            ?: return ActionResult.Error("Complete your profile setup first")
+
         val now = System.currentTimeMillis()
         val displayTime = formatShortTime(now)
 
         val savedAttachmentPath = attachment?.let { persistLocalFile(it) }
         val attachmentBadge = attachment?.let { fileExtensionBadge(it.name) }
-        val attachmentSizeLabel = attachment?.let { "${formatFileSize(it.sizeBytes)} · Saved offline" }
+        val attachmentSizeLabel = attachment?.let { "${formatFileSize(it.sizeBytes)} · Tap to open" }
 
         val payload = MeshAppPayload.Chat(
-            conversationId = if (conv.isGroup) conv.id else (self?.peerHexId ?: "me"),
+            conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
             isGroup = conv.isGroup,
             groupTitle = if (conv.isGroup) conv.title else null,
-            senderName = self?.fullName ?: "Arjun Mehta",
-            senderInitials = self?.initials ?: "AM",
-            senderColor = self?.avatarColor ?: "avatar-me",
+            senderName = self.fullName,
+            senderInitials = self.initials,
+            senderColor = self.avatarColor,
             text = trimmed,
             attachmentName = attachment?.name,
             attachmentBadge = attachmentBadge,
@@ -249,28 +269,29 @@ class BitChatRepository @Inject constructor(
             sentAtEpochMs = now
         )
 
+        val encoded = MeshAppPayloadCodec.encode(payload)
         var packetIdHex: String? = null
         var deliveryStatus = "queued"
+        var feedback = "Queued offline — will send when BLE peers connect"
 
-        val encoded = MeshAppPayloadCodec.encode(payload)
         if (session.isRunning()) {
+            val connectedCount = session.readyPeers().size
             if (conv.isGroup) {
-                val msgKey = session.sendBroadcast(encoded)
-                packetIdHex = msgKey?.toString()
-                deliveryStatus = if (session.readyPeers().isNotEmpty()) "relayed" else "queued"
-                recordActivity("Broadcast chat", "Sent to ${conv.title} (${session.readyPeers().size} peers)")
+                if (connectedCount > 0) {
+                    packetIdHex = session.sendBroadcast(encoded)?.toString()
+                    deliveryStatus = "relayed"
+                    feedback = "Broadcast to $connectedCount BLE peer${if (connectedCount == 1) "" else "s"}"
+                    recordActivity("Broadcast chat", "Sent to ${conv.title} ($connectedCount peer(s))")
+                }
             } else {
-                val targetHex = conv.peerHexId
-                val targetPeer = targetHex?.let { runCatching { PeerId(it) }.getOrNull() }
-                if (targetPeer != null && targetPeer != PeerId.BROADCAST) {
-                    val msgKey = session.sendMessage(targetPeer, encoded)
-                    packetIdHex = msgKey?.toString()
-                    deliveryStatus = if (session.readyPeers().isNotEmpty()) "relayed" else "queued"
-                    recordActivity("BLE message queued", "To ${conv.title} (${targetPeer.value.take(8)})")
+                val targetPeer = conv.peerHexId?.let { runCatching { PeerId(it) }.getOrNull() }
+                if (targetPeer != null && targetPeer != PeerId.BROADCAST && connectedCount > 0) {
+                    packetIdHex = session.sendMessage(targetPeer, encoded)?.toString()
+                    deliveryStatus = "relayed"
+                    feedback = "Sent over BLE mesh — awaiting delivery ACK"
+                    recordActivity("BLE message sent", "To ${conv.title} (${targetPeer.value.take(8)}…)")
                 }
             }
-        } else {
-            deliveryStatus = "delivered" // Offline local demo mode when BLE service is stopped
         }
 
         dao.insertMessage(
@@ -278,7 +299,7 @@ class BitChatRepository @Inject constructor(
                 packetId = packetIdHex ?: UUID.randomUUID().toString(),
                 conversationId = conversationId,
                 senderId = "me",
-                senderName = self?.fullName ?: "Arjun Mehta",
+                senderName = self.fullName,
                 entryType = "message",
                 body = trimmed.ifEmpty { null },
                 hasAttachment = attachment != null,
@@ -300,16 +321,19 @@ class BitChatRepository @Inject constructor(
             lastActivityAt = now,
             unread = false
         )
-        return true
+        return ActionResult.Success(feedback)
     }
 
-    suspend fun postAnnouncement(tag: String, title: String, body: String): Boolean {
+    suspend fun postAnnouncement(tag: String, title: String, body: String): ActionResult {
         ensureInitialized()
         val cleanTitle = title.trim()
         val cleanBody = body.trim()
-        if (cleanTitle.isEmpty() || cleanBody.isEmpty()) return false
-
+        if (cleanTitle.isEmpty() || cleanBody.isEmpty()) {
+            return ActionResult.Error("Title and details are required")
+        }
         val self = dao.getSelfUser()
+            ?: return ActionResult.Error("Complete your profile setup first")
+
         val now = System.currentTimeMillis()
         val remoteId = "ann-${UUID.randomUUID()}"
 
@@ -320,30 +344,31 @@ class BitChatRepository @Inject constructor(
                 title = cleanTitle,
                 body = cleanBody,
                 authorId = "me",
-                authorName = self?.fullName ?: "Arjun Mehta",
-                authorInitials = self?.initials ?: "AM",
-                authorColor = self?.avatarColor ?: "avatar-me",
+                authorName = self.fullName,
+                authorInitials = self.initials,
+                authorColor = self.avatarColor,
                 featured = false,
-                displayDate = "Just now",
+                displayDate = formatShortTime(now),
                 createdAt = now
             )
         )
 
-        if (session.isRunning()) {
+        if (session.isRunning() && session.readyPeers().isNotEmpty()) {
             val payload = MeshAppPayload.Announcement(
                 remoteId = remoteId,
                 tag = tag,
                 title = cleanTitle,
                 body = cleanBody,
-                authorName = self?.fullName ?: "Arjun Mehta",
-                authorInitials = self?.initials ?: "AM",
-                authorColor = self?.avatarColor ?: "avatar-me",
+                authorName = self.fullName,
+                authorInitials = self.initials,
+                authorColor = self.avatarColor,
                 createdAtEpochMs = now
             )
             session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
-            recordActivity("Announcement broadcast", "\"$cleanTitle\" flooded across campus mesh")
+            recordActivity("Announcement broadcast", "\"$cleanTitle\" flooded to ${session.readyPeers().size} peer(s)")
+            return ActionResult.Success("Broadcast across BLE mesh")
         }
-        return true
+        return ActionResult.Success("Saved locally (start BLE Mesh to broadcast to nearby phones)")
     }
 
     suspend fun shareNote(
@@ -351,13 +376,16 @@ class BitChatRepository @Inject constructor(
         title: String,
         description: String,
         pickedFile: PickedLocalFile?
-    ): Boolean {
+    ): ActionResult {
         ensureInitialized()
         val cleanTitle = title.trim()
         val cleanDesc = description.trim()
-        if (cleanTitle.isEmpty() || cleanDesc.isEmpty()) return false
-
+        if (cleanTitle.isEmpty() || cleanDesc.isEmpty()) {
+            return ActionResult.Error("Title and description are required")
+        }
         val self = dao.getSelfUser()
+            ?: return ActionResult.Error("Complete your profile setup first")
+
         val now = System.currentTimeMillis()
         val remoteId = "note-${UUID.randomUUID()}"
         val savedPath = pickedFile?.let { persistLocalFile(it) }
@@ -372,30 +400,30 @@ class BitChatRepository @Inject constructor(
                 description = cleanDesc,
                 noteType = "Shared note",
                 authorId = "me",
-                authorName = self?.fullName ?: "Arjun Mehta",
-                authorInitials = self?.initials ?: "AM",
-                authorColor = self?.avatarColor ?: "avatar-me",
+                authorName = self.fullName,
+                authorInitials = self.initials,
+                authorColor = self.avatarColor,
                 fileName = pickedFile?.name,
                 mimeType = pickedFile?.mimeType,
                 sizeBytes = sizeBytes,
                 sizeLabel = sizeLabel,
                 localFilePath = savedPath,
                 availableOffline = true,
-                displayDate = "Just now",
+                displayDate = formatShortTime(now),
                 createdAt = now
             )
         )
 
-        if (session.isRunning()) {
+        if (session.isRunning() && session.readyPeers().isNotEmpty()) {
             val payload = MeshAppPayload.SharedNote(
                 remoteId = remoteId,
                 category = category,
                 title = cleanTitle,
                 description = cleanDesc,
                 noteType = "Shared note",
-                authorName = self?.fullName ?: "Arjun Mehta",
-                authorInitials = self?.initials ?: "AM",
-                authorColor = self?.avatarColor ?: "avatar-me",
+                authorName = self.fullName,
+                authorInitials = self.initials,
+                authorColor = self.avatarColor,
                 fileName = pickedFile?.name,
                 mimeType = pickedFile?.mimeType,
                 sizeBytes = sizeBytes,
@@ -403,23 +431,42 @@ class BitChatRepository @Inject constructor(
                 createdAtEpochMs = now
             )
             session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
-            recordActivity("Note broadcast", "\"$cleanTitle\" shared across campus mesh")
+            recordActivity("Study note broadcast", "\"$cleanTitle\" shared to ${session.readyPeers().size} peer(s)")
+            return ActionResult.Success("Shared note broadcast across BLE mesh")
         }
-        return true
+        return ActionResult.Success("Saved offline on device")
     }
 
-    suspend fun sendFilesToPeer(peerId: String, files: List<PickedLocalFile>): Boolean {
+    suspend fun sendFilesToPeer(peerId: String, files: List<PickedLocalFile>): ActionResult {
         ensureInitialized()
-        if (files.isEmpty()) return false
-        val peer = dao.getPeerById(peerId) ?: dao.getPeerByHexId(peerId) ?: return false
-        val self = dao.getSelfUser()
-        val now = System.currentTimeMillis()
+        if (files.isEmpty()) return ActionResult.Error("Select at least one file")
+        val self = dao.getSelfUser() ?: return ActionResult.Error("Complete your profile setup first")
+        val peer = dao.getPeerById(peerId) ?: dao.getPeerByHexId(peerId)
+            ?: return ActionResult.Error("Selected peer not found")
 
-        val transferId = "out-${UUID.randomUUID().toString().take(8)}"
-        val fileItems = files.map { TransferFileItem(it.name, it.sizeBytes, it.mimeType) }
+        if (!session.isRunning()) {
+            return ActionResult.Error("Start the Bluetooth LE Mesh in the Mesh tab first")
+        }
+
+        val targetPeerId = peer.peerHexId?.let { runCatching { PeerId(it) }.getOrNull() }
+        if (targetPeerId == null || targetPeerId !in session.readyPeers()) {
+            return ActionResult.Error("${peer.fullName} is not currently connected over Bluetooth LE")
+        }
+
         val firstFile = files.first()
-        val localCopyPath = persistLocalFile(firstFile)
         val rawBytes = readPickedFileBytes(firstFile)
+            ?: return ActionResult.Error("Could not read ${firstFile.name}")
+
+        if (rawBytes.size > MAX_BLE_FILE_BYTES) {
+            return ActionResult.Error(
+                "File exceeds ${formatFileSize(MAX_BLE_FILE_BYTES.toLong())} BLE transfer limit"
+            )
+        }
+
+        val now = System.currentTimeMillis()
+        val transferId = "out-${UUID.randomUUID().toString().take(8)}"
+        val localCopyPath = saveRawBytesToFilesDir(firstFile.name, rawBytes).absolutePath
+        val fileItems = listOf(TransferFileItem(firstFile.name, rawBytes.size.toLong(), firstFile.mimeType))
 
         dao.upsertTransfer(
             FileTransferEntity(
@@ -432,82 +479,58 @@ class BitChatRepository @Inject constructor(
                 peerColor = peer.avatarColor,
                 filesJson = json.encodeToString(fileItems),
                 status = "sending",
-                progress = 5,
+                progress = 0,
                 localFilePath = localCopyPath,
-                displayTime = "Just now",
+                displayTime = formatShortTime(now),
                 createdAt = now
             )
         )
 
-        val targetPeerId = peer.peerHexId?.let { runCatching { PeerId(it) }.getOrNull() }
-        val canUseRealBle = session.isRunning() &&
-            targetPeerId != null &&
-            targetPeerId in session.readyPeers() &&
-            rawBytes != null &&
-            rawBytes.size <= MAX_BLE_FILE_BYTES
-
-        if (canUseRealBle && targetPeerId != null && rawBytes != null) {
-            val totalChunks = max(1, ceil(rawBytes.size.toDouble() / MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES).toInt())
-            outgoingFiles[transferId] = OutgoingPendingFile(
-                destination = targetPeerId,
-                fileName = firstFile.name,
-                bytes = rawBytes
-            )
-            val offer = MeshAppPayload.FileOffer(
-                transferId = transferId,
-                fileName = firstFile.name,
-                mimeType = firstFile.mimeType,
-                sizeBytes = rawBytes.size.toLong(),
-                totalChunks = totalChunks,
-                senderName = self?.fullName ?: "Arjun Mehta",
-                senderInitials = self?.initials ?: "AM",
-                senderColor = self?.avatarColor ?: "avatar-me",
-                createdAtEpochMs = now
-            )
-            session.sendMessage(targetPeerId, MeshAppPayloadCodec.encode(offer))
-            recordActivity("File offer sent", "${firstFile.name} ($totalChunks chunks) -> ${peer.fullName}")
-        } else {
-            // Smooth offline/queued progress for non-connected demo peers or large files
-            scope.launch {
-                var progress = 15
-                while (progress < 100) {
-                    delay(220)
-                    progress = (progress + 20).coerceAtMost(100)
-                    val nextStatus = if (progress >= 100) "sent" else "sending"
-                    dao.updateTransferStatus(transferId, nextStatus, progress, "Just now")
-                }
-            }
-        }
-        return true
+        val totalChunks = max(1, ceil(rawBytes.size.toDouble() / MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES).toInt())
+        outgoingFiles[transferId] = OutgoingPendingFile(
+            destination = targetPeerId,
+            fileName = firstFile.name,
+            bytes = rawBytes
+        )
+        val offer = MeshAppPayload.FileOffer(
+            transferId = transferId,
+            fileName = firstFile.name,
+            mimeType = firstFile.mimeType,
+            sizeBytes = rawBytes.size.toLong(),
+            totalChunks = totalChunks,
+            senderName = self.fullName,
+            senderInitials = self.initials,
+            senderColor = self.avatarColor,
+            createdAtEpochMs = now
+        )
+        session.sendMessage(targetPeerId, MeshAppPayloadCodec.encode(offer))
+        recordActivity("File offer sent", "${firstFile.name} ($totalChunks chunks) -> ${peer.fullName}")
+        return ActionResult.Success("Offer sent to ${peer.fullName} — waiting for them to accept")
     }
 
-    suspend fun respondToIncomingTransfer(transferId: String, accept: Boolean) {
-        val transfer = dao.getTransferById(transferId) ?: return
-        if (transfer.status != "waiting") return
+    suspend fun respondToIncomingTransfer(transferId: String, accept: Boolean): ActionResult {
+        val transfer = dao.getTransferById(transferId)
+            ?: return ActionResult.Error("Transfer not found")
+        if (transfer.status != "waiting") return ActionResult.Error("Transfer already handled")
 
         val peerId = transfer.peerHexId?.let { runCatching { PeerId(it) }.getOrNull() }
-        val isRealBleTransfer = peerId != null &&
-            session.isRunning() &&
-            incomingBuffers.containsKey(transferId)
+            ?: return ActionResult.Error("Sender peer ID unavailable")
 
-        if (isRealBleTransfer && peerId != null) {
-            val response = MeshAppPayload.FileResponse(transferId = transferId, accepted = accept)
-            session.sendMessage(peerId, MeshAppPayloadCodec.encode(response))
-            if (accept) {
-                dao.updateTransferStatus(transferId, "sending", 5, "Just now")
-                recordActivity("Transfer accepted", "Receiving files from ${transfer.peerName}")
-            } else {
-                incomingBuffers.remove(transferId)
-                dao.updateTransferStatus(transferId, "declined", 0, "Just now")
-                recordActivity("Transfer declined", "Declined transfer from ${transfer.peerName}")
-            }
+        if (!session.isRunning()) {
+            return ActionResult.Error("Start Bluetooth LE Mesh to receive files")
+        }
+
+        val response = MeshAppPayload.FileResponse(transferId = transferId, accepted = accept)
+        session.sendMessage(peerId, MeshAppPayloadCodec.encode(response))
+        if (accept) {
+            dao.updateTransferStatus(transferId, "sending", 5, formatShortTime(System.currentTimeMillis()))
+            recordActivity("Transfer accepted", "Receiving files from ${transfer.peerName}")
+            return ActionResult.Success("Accepted — receiving chunks over BLE…")
         } else {
-            dao.updateTransferStatus(
-                transferId = transferId,
-                status = if (accept) "received" else "declined",
-                progress = if (accept) 100 else 0,
-                displayTime = "Just now"
-            )
+            incomingBuffers.remove(transferId)
+            dao.updateTransferStatus(transferId, "declined", 0, formatShortTime(System.currentTimeMillis()))
+            recordActivity("Transfer declined", "Declined transfer from ${transfer.peerName}")
+            return ActionResult.Success("Transfer declined")
         }
     }
 
@@ -530,8 +553,34 @@ class BitChatRepository @Inject constructor(
         return PickedLocalFile(uri = uri, name = name, mimeType = mime, sizeBytes = size)
     }
 
+    fun openLocalFile(localFilePath: String?, mimeType: String?): ActionResult {
+        if (localFilePath.isNullOrBlank()) {
+            return ActionResult.Error("No local file attached to open")
+        }
+        val file = File(localFilePath)
+        if (!file.exists()) {
+            return ActionResult.Error("File not found on device storage")
+        }
+        return try {
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, mimeType ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            ActionResult.Success("Opening ${file.name}")
+        } catch (_: Exception) {
+            ActionResult.Error("No app installed to open ${file.name}")
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Inbound BLE Mesh Collectors
+    // Inbound BLE Mesh Collectors + Store-and-Forward Flush
     // -------------------------------------------------------------------------
 
     private fun observeMeshLifecycle() {
@@ -586,7 +635,7 @@ class BitChatRepository @Inject constructor(
                                     initials = shortTag.take(2),
                                     avatarColor = avatarColorForPeer(hex),
                                     roleLabel = "Nearby BLE Device",
-                                    campus = "JSS Campus",
+                                    campus = "JSSATE Bengaluru",
                                     statusLabel = "BLE Connected",
                                     isSelf = false,
                                     isNearby = true,
@@ -596,9 +645,11 @@ class BitChatRepository @Inject constructor(
                                 )
                             )
                         }
-                        startOrOpenPeerConversation(hex)
+                        val convId = startOrOpenPeerConversation(hex)
                         recordActivity("Peer connected", "BLE handshake ready with ${hex.take(8)}…")
                         broadcastOwnProfile()
+                        flushQueuedMessages(convId, event.peerId)
+                        flushQueuedMessages(BitChatInitialData.CAMPUS_BROADCAST_ID, null)
                     }
 
                     is LinkEvent.Disconnected -> {
@@ -607,7 +658,7 @@ class BitChatRepository @Inject constructor(
                             peerHexId = hex,
                             connected = false,
                             nearby = false,
-                            statusLabel = "Last seen just now",
+                            statusLabel = "Offline",
                             signalBars = 0,
                             lastSeenAt = System.currentTimeMillis()
                         )
@@ -622,6 +673,40 @@ class BitChatRepository @Inject constructor(
         }
     }
 
+    private suspend fun flushQueuedMessages(conversationId: String, targetPeer: PeerId?) {
+        if (!session.isRunning()) return
+        val self = dao.getSelfUser() ?: return
+        val conv = dao.getConversationById(conversationId) ?: return
+        val queued = dao.getQueuedOutgoingMessages(conversationId)
+        if (queued.isEmpty()) return
+
+        for (msg in queued) {
+            val payload = MeshAppPayload.Chat(
+                conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
+                isGroup = conv.isGroup,
+                groupTitle = if (conv.isGroup) conv.title else null,
+                senderName = self.fullName,
+                senderInitials = self.initials,
+                senderColor = self.avatarColor,
+                text = msg.body.orEmpty(),
+                attachmentName = msg.attachmentName,
+                attachmentBadge = msg.attachmentBadge,
+                attachmentSizeLabel = msg.attachmentSizeLabel,
+                sentAtEpochMs = msg.createdAt
+            )
+            val encoded = MeshAppPayloadCodec.encode(payload)
+            val msgKey = if (conv.isGroup || targetPeer == null) {
+                session.sendBroadcast(encoded)
+            } else {
+                session.sendMessage(targetPeer, encoded)
+            }
+            if (msgKey != null) {
+                dao.updateMessagePacketAndStatus(msg.id, msgKey.toString(), "relayed")
+            }
+        }
+        recordActivity("Outbox flushed", "Sent ${queued.size} queued message(s) to ${conv.title}")
+    }
+
     private fun observeMeshEvents() {
         scope.launch {
             session.meshEvents.collect { event ->
@@ -630,28 +715,17 @@ class BitChatRepository @Inject constructor(
                     is MeshEvent.MessageDelivered -> handleDeliveredPacket(event)
 
                     is MeshEvent.EndToEndAckReceived -> {
-                        val msgHex = event.messageId.toString()
-                        dao.updateMessageDeliveryStatus(msgHex, "delivered")
-                        recordActivity(
-                            "End-to-end ACK",
-                            "Confirmed by ${event.acknowledgedBy.value.take(8)}…"
-                        )
+                        dao.updateMessageDeliveryStatus(event.messageId.toString(), "delivered")
+                        recordActivity("End-to-end ACK", "Confirmed by ${event.acknowledgedBy.value.take(8)}…")
                     }
 
                     is MeshEvent.MessageDeliveryFailed -> {
-                        val msgHex = event.messageId.toString()
-                        dao.updateMessageDeliveryStatus(msgHex, "failed")
-                        recordActivity(
-                            "Delivery failed",
-                            "No ACK from ${event.destination.value.take(8)}…"
-                        )
+                        dao.updateMessageDeliveryStatus(event.messageId.toString(), "failed")
+                        recordActivity("Delivery failed", "No ACK from ${event.destination.value.take(8)}…")
                     }
 
                     is MeshEvent.PacketRelayed -> {
-                        recordActivity(
-                            "Packet relayed",
-                            "Forwarded ${event.packetType} to ${event.forwardedTo.size} peer(s)"
-                        )
+                        recordActivity("Packet relayed", "Forwarded ${event.packetType} to ${event.forwardedTo.size} peer(s)")
                     }
 
                     is MeshEvent.TtlExpired -> {
@@ -684,13 +758,13 @@ class BitChatRepository @Inject constructor(
             is MeshAppPayload.FileResponse -> handleInboundFileResponse(decoded)
             is MeshAppPayload.FileChunk -> handleInboundFileChunk(decoded)
             null -> {
-                // Backward compatibility with plain UTF-8 text messages
                 val rawText = event.packet.payload.toString(Charsets.UTF_8).trim()
                 if (rawText.isNotEmpty()) {
                     val fallback = MeshAppPayload.Chat(
                         conversationId = sourceHex,
                         isGroup = false,
-                        senderName = dao.getPeerByHexId(sourceHex)?.fullName ?: "Peer ${sourceHex.take(6).uppercase(Locale.ROOT)}",
+                        senderName = dao.getPeerByHexId(sourceHex)?.fullName
+                            ?: "Peer ${sourceHex.take(6).uppercase(Locale.ROOT)}",
                         senderInitials = sourceHex.take(2).uppercase(Locale.ROOT),
                         senderColor = avatarColorForPeer(sourceHex),
                         text = rawText,
@@ -751,16 +825,16 @@ class BitChatRepository @Inject constructor(
                 dao.upsertConversation(
                     ConversationEntity(
                         id = chat.conversationId,
-                        title = chat.groupTitle ?: "Campus Group",
-                        initials = computeInitials(chat.groupTitle ?: "CG"),
+                        title = chat.groupTitle ?: "Campus Broadcast",
+                        initials = computeInitials(chat.groupTitle ?: "CB"),
                         avatarColor = "avatar-study",
                         roleLabel = "Group · BLE Mesh Broadcast",
-                        statusLabel = "Broadcast channel",
+                        statusLabel = "Multi-hop broadcast channel",
                         isGroup = true,
-                        memberCount = 4,
+                        memberCount = 2,
                         unread = true,
                         lastMessagePreview = chat.text,
-                        displayTime = "Just now",
+                        displayTime = formatShortTime(chat.sentAtEpochMs),
                         relaySummary = "Group mesh broadcast · $hopsUsed relay hop(s)",
                         lastActivityAt = chat.sentAtEpochMs
                     )
@@ -815,7 +889,7 @@ class BitChatRepository @Inject constructor(
         dao.updateConversationPreview(
             conversationId = convId,
             preview = preview.ifEmpty { "Shared ${chat.attachmentName ?: "file"}" },
-            displayTime = "Just now",
+            displayTime = formatShortTime(chat.sentAtEpochMs),
             lastActivityAt = chat.sentAtEpochMs,
             unread = true
         )
@@ -834,7 +908,7 @@ class BitChatRepository @Inject constructor(
                 authorInitials = ann.authorInitials,
                 authorColor = ann.authorColor,
                 featured = false,
-                displayDate = "Just now",
+                displayDate = formatShortTime(ann.createdAtEpochMs),
                 createdAt = ann.createdAtEpochMs
             )
         )
@@ -858,7 +932,7 @@ class BitChatRepository @Inject constructor(
                 sizeBytes = note.sizeBytes,
                 sizeLabel = note.sizeLabel,
                 availableOffline = true,
-                displayDate = "Just now",
+                displayDate = formatShortTime(note.createdAtEpochMs),
                 createdAt = note.createdAtEpochMs
             )
         )
@@ -885,7 +959,7 @@ class BitChatRepository @Inject constructor(
                 ),
                 status = "waiting",
                 progress = 0,
-                displayTime = "Just now",
+                displayTime = formatShortTime(offer.createdAtEpochMs),
                 createdAt = offer.createdAtEpochMs
             )
         )
@@ -895,7 +969,7 @@ class BitChatRepository @Inject constructor(
     private suspend fun handleInboundFileResponse(response: MeshAppPayload.FileResponse) {
         val pending = outgoingFiles.remove(response.transferId) ?: return
         if (!response.accepted) {
-            dao.updateTransferStatus(response.transferId, "declined", 0, "Just now")
+            dao.updateTransferStatus(response.transferId, "declined", 0, formatShortTime(System.currentTimeMillis()))
             recordActivity("File declined", "${pending.fileName} declined by peer")
             return
         }
@@ -917,7 +991,7 @@ class BitChatRepository @Inject constructor(
                 session.sendMessage(pending.destination, MeshAppPayloadCodec.encode(chunkPayload))
                 val progress = (((index + 1).toDouble() / totalChunks) * 100).roundToInt().coerceIn(1, 100)
                 val status = if (index + 1 >= totalChunks) "sent" else "sending"
-                dao.updateTransferStatus(response.transferId, status, progress, "Just now")
+                dao.updateTransferStatus(response.transferId, status, progress, formatShortTime(System.currentTimeMillis()))
                 delay(40)
             }
             recordActivity("File sent over BLE", "${pending.fileName} ($totalChunks chunks)")
@@ -947,12 +1021,12 @@ class BitChatRepository @Inject constructor(
                 transferId = chunk.transferId,
                 status = "received",
                 progress = 100,
-                displayTime = "Just now",
+                displayTime = formatShortTime(System.currentTimeMillis()),
                 localFilePath = savedFile.absolutePath
             )
-            recordActivity("File received", "${buffer.fileName} saved offline")
+            recordActivity("File received", "${buffer.fileName} saved to device")
         } else {
-            dao.updateTransferStatus(chunk.transferId, "sending", progress, "Just now")
+            dao.updateTransferStatus(chunk.transferId, "sending", progress, formatShortTime(System.currentTimeMillis()))
         }
     }
 
@@ -970,10 +1044,6 @@ class BitChatRepository @Inject constructor(
         )
         session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
     }
-
-    // -------------------------------------------------------------------------
-    // Local File Helpers & Telemetry
-    // -------------------------------------------------------------------------
 
     private suspend fun persistLocalFile(picked: PickedLocalFile): String? = withContext(Dispatchers.IO) {
         val bytes = readPickedFileBytes(picked) ?: return@withContext null
@@ -1008,8 +1078,7 @@ class BitChatRepository @Inject constructor(
     }
 
     companion object {
-        // Practical cap for direct BLE GATT chunked transfer (~256 KB -> ~128 chunks)
-        const val MAX_BLE_FILE_BYTES: Int = 256 * 1024
+        const val MAX_BLE_FILE_BYTES: Int = 512 * 1024
 
         fun formatShortTime(epochMs: Long): String {
             return SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(epochMs))

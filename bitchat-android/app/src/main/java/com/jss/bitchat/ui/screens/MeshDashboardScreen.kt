@@ -118,20 +118,20 @@ fun MeshDashboardScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 CampusAvatar(
-                    initials = selfProfile?.initials ?: "AM",
+                    initials = selfProfile?.initials ?: "ME",
                     colorToken = selfProfile?.avatarColor ?: "avatar-me",
                     size = 46.dp,
                     showOnlineDot = meshState is MeshUiState.Running
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = selfProfile?.fullName ?: "Arjun Mehta",
+                        text = selfProfile?.fullName ?: "Campus User",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = CampusInk
                     )
                     Text(
-                        text = "${selfProfile?.roleLabel ?: "Computer Science · Year 2"} · ${selfProfile?.campus ?: "JSS Campus"}",
+                        text = "${selfProfile?.roleLabel ?: "Student"} · ${selfProfile?.campus ?: "JSSATE Bengaluru"}",
                         style = MaterialTheme.typography.bodySmall,
                         color = CampusMuted
                     )
@@ -411,9 +411,9 @@ fun MeshDashboardScreen(
 
     if (showProfileDialog) {
         EditProfileDialog(
-            initialName = selfProfile?.fullName ?: "Arjun Mehta",
-            initialRole = selfProfile?.roleLabel ?: "Computer Science · Year 2",
-            initialCampus = selfProfile?.campus ?: "JSS Campus",
+            initialName = selfProfile?.fullName.orEmpty(),
+            initialRole = selfProfile?.roleLabel.orEmpty(),
+            initialCampus = selfProfile?.campus ?: "JSSATE Bengaluru",
             onDismiss = { showProfileDialog = false },
             onSave = { name, role, campus ->
                 onUpdateProfile(name, role, campus)
