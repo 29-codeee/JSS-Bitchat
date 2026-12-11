@@ -223,6 +223,9 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                     },
                     onOpenAttachment = { path ->
                         viewModel.openLocalFile(path, null)
+                    },
+                    onRenameConversation = { newName ->
+                        viewModel.renameConversation(activeConversation.id, newName)
                     }
                 )
             } else {

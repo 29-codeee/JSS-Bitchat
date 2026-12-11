@@ -196,6 +196,12 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun renameConversation(conversationId: String, newName: String) {
+        viewModelScope.launch {
+            emitResult(repository.renamePeerOrConversation(conversationId, newName))
+        }
+    }
+
     fun showToast(message: String) {
         _toasts.tryEmit(message)
     }

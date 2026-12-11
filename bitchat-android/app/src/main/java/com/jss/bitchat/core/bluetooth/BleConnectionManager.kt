@@ -522,7 +522,7 @@ class BleConnectionManager(
                     }
 
                     BleLinkRole.PERIPHERAL -> {
-                        if (server.sendTx(link.address, fragment)) {
+                        if (server.sendTxSuspend(link.address, fragment)) {
                             GattOpResult.Success()
                         } else {
                             GattOpResult.Failure(-1, "TX notification rejected")

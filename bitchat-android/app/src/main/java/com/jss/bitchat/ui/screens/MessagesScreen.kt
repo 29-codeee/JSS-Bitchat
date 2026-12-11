@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PersonSearch
@@ -450,10 +451,12 @@ fun ChatThreadScreen(
     isBleLive: Boolean,
     onBack: () -> Unit,
     onSendMessage: (String, Uri?) -> Unit,
-    onOpenAttachment: (String?) -> Unit = {}
+    onOpenAttachment: (String?) -> Unit = {},
+    onRenameConversation: (String) -> Unit = {}
 ) {
     var draftText by remember { mutableStateOf("") }
     var showDetailsDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val attachLauncher = rememberLauncherForActivityResult(
@@ -502,6 +505,11 @@ fun ChatThreadScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isBleLive) CampusGreenHighlight else CampusMuted
                     )
+                }
+                if (!conversation.isGroup) {
+                    IconButton(onClick = { showRenameDialog = true }) {
+                        Icon(Icons.Default.Edit, contentDescription = "Rename contact", tint = CampusGreen)
+                    }
                 }
                 IconButton(onClick = { showDetailsDialog = true }) {
                     Icon(Icons.Default.Info, contentDescription = "Relay path details", tint = CampusMuted)
@@ -624,6 +632,45 @@ fun ChatThreadScreen(
         RelayDetailsDialog(
             conversation = conversation,
             onDismiss = { showDetailsDialog = false }
+        )
+    }
+
+    if (showRenameDialog) {
+        var editedName by remember(conversation.title) { mutableStateOf(conversation.title) }
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = CampusSurface,
+            title = { Text("Rename contact", color = CampusInk) },
+            text = {
+                OutlinedTextField(
+                    value = editedName,
+                    onValueChange = { if (it.length <= 50) editedName = it },
+                    label = { Text("Display name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CampusGreen,
+                        unfocusedBorderColor = CampusBorder
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRenameConversation(editedName)
+                        showRenameDialog = false
+                    },
+                    enabled = editedName.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = CampusGreen)
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel", color = CampusMuted)
+                }
+            }
         )
     }
 }

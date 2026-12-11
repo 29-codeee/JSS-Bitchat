@@ -189,6 +189,21 @@ class BitChatRepository @Inject constructor(
         return ActionResult.Success("Profile saved")
     }
 
+    suspend fun renamePeerOrConversation(conversationId: String, newName: String): ActionResult {
+        val cleanName = newName.trim()
+        if (cleanName.isEmpty()) return ActionResult.Error("Name cannot be empty")
+        val conv = dao.getConversationById(conversationId)
+            ?: return ActionResult.Error("Conversation not found")
+        val initials = computeInitials(cleanName)
+        dao.upsertConversation(conv.copy(title = cleanName, initials = initials))
+        conv.peerHexId?.let { hex ->
+            dao.getPeerByHexId(hex)?.let { peer ->
+                dao.upsertPeer(peer.copy(fullName = cleanName, initials = initials))
+            }
+        }
+        return ActionResult.Success("Renamed to $cleanName")
+    }
+
     suspend fun markConversationRead(conversationId: String) {
         dao.markConversationRead(conversationId)
     }
@@ -660,9 +675,16 @@ class BitChatRepository @Inject constructor(
                         }
                         val convId = startOrOpenPeerConversation(hex)
                         recordActivity("Peer connected", "BLE handshake ready with ${hex.take(8)}…")
-                        broadcastOwnProfile()
-                        flushQueuedMessages(convId, event.peerId)
-                        flushQueuedMessages(BitChatInitialData.CAMPUS_BROADCAST_ID, null)
+                        // Give the remote peer a moment to register the READY link and subscribe
+                        // to notifications, then send our Profile reliably (with ACK/retry) plus
+                        // a multi-hop broadcast so distant peers also learn our name & public key.
+                        scope.launch {
+                            delay(600L)
+                            sendOwnProfileTo(event.peerId)
+                            broadcastOwnProfile()
+                            flushQueuedMessages(convId, event.peerId)
+                            flushQueuedMessages(BitChatInitialData.CAMPUS_BROADCAST_ID, null)
+                        }
                     }
 
                     is LinkEvent.Disconnected -> {
@@ -1128,6 +1150,23 @@ class BitChatRepository @Inject constructor(
         } catch (_: Exception) {
             plainBytes to false
         }
+    }
+
+    private suspend fun sendOwnProfileTo(destination: PeerId) {
+        if (!session.isRunning()) return
+        val self = dao.getSelfUser() ?: return
+        val peerId = session.getOrCreateLocalPeerId()
+        val myKeys = keyPairStore.getOrCreateKeyPair()
+        val payload = MeshAppPayload.Profile(
+            peerHexId = peerId.value,
+            fullName = self.fullName,
+            initials = self.initials,
+            avatarColor = self.avatarColor,
+            roleLabel = self.roleLabel,
+            campus = self.campus,
+            publicKeyBase64 = myKeys.publicKeyBase64
+        )
+        session.sendMessage(destination, MeshAppPayloadCodec.encode(payload))
     }
 
     private suspend fun broadcastOwnProfile() {

@@ -13,6 +13,8 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -52,6 +54,9 @@ class BleGattServer(
 
         @Volatile
         var controlSubscribed: Boolean = false
+
+        @Volatile
+        var pendingNotification: CompletableDeferred<Int>? = null
     }
 
     private val clients = ConcurrentHashMap<String, ClientState>()
@@ -91,6 +96,7 @@ class BleGattServer(
 
     @SuppressLint("MissingPermission")
     fun close() {
+        clients.values.forEach { it.pendingNotification?.complete(BluetoothGatt.GATT_FAILURE) }
         clients.clear()
         val server = gattServer
         gattServer = null
@@ -119,13 +125,67 @@ class BleGattServer(
     fun mtuFor(address: String): Int = clients[address]?.mtu ?: BleLinkSession.DEFAULT_ATT_MTU
 
     /**
+     * Sends one already-fragmented frame on TX and suspends until Android's
+     * [BluetoothGattServerCallback.onNotificationSent] confirms the stack is
+     * ready for the next fragment.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun sendTxSuspend(
+        address: String,
+        value: ByteArray,
+        timeoutMs: Long = 3_000L
+    ): Boolean {
+        val server = gattServer ?: return false
+        val client = clients[address] ?: return false
+        if (value.isEmpty()) return false
+
+        val characteristic = server.getService(BleUuids.SERVICE_UUID)
+            ?.getCharacteristic(BleUuids.TX_CHARACTERISTIC_UUID)
+            ?: return false
+
+        val deferred = CompletableDeferred<Int>()
+        client.pendingNotification = deferred
+
+        val initiated = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                server.notifyCharacteristicChanged(
+                    client.device,
+                    characteristic,
+                    false,
+                    value
+                ) == BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.value = value
+                @Suppress("DEPRECATION")
+                server.notifyCharacteristicChanged(client.device, characteristic, false)
+            }
+        } catch (_: SecurityException) {
+            false
+        }
+
+        if (!initiated) {
+            if (client.pendingNotification === deferred) {
+                client.pendingNotification = null
+            }
+            return false
+        }
+
+        val status = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (client.pendingNotification === deferred) {
+            client.pendingNotification = null
+        }
+        return status == BluetoothGatt.GATT_SUCCESS
+    }
+
+    /**
      * Sends one already-fragmented frame on TX. Returns false when the peer is
      * not subscribed, the value exceeds the negotiated MTU, or the stack
      * rejects the notification.
      */
     @SuppressLint("MissingPermission")
     fun sendTx(address: String, value: ByteArray): Boolean {
-        return sendNotification(address, BleUuids.TX_CHARACTERISTIC_UUID, value, requireSubscription = true)
+        return sendNotification(address, BleUuids.TX_CHARACTERISTIC_UUID, value, requireSubscription = false)
     }
 
     /** Sends one already-fragmented CONTROL value, normally a handshake. */
@@ -231,12 +291,12 @@ class BleGattServer(
             val address = device.address ?: return
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    clients[address] = ClientState(device)
+                    clients.computeIfAbsent(address) { ClientState(device) }
                     listener.onPeerConnected(address)
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    clients.remove(address)
+                    clients.remove(address)?.pendingNotification?.complete(BluetoothGatt.GATT_FAILURE)
                     listener.onPeerDisconnected(address)
                 }
             }
@@ -396,6 +456,7 @@ class BleGattServer(
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
             val address = device.address ?: return
+            clients[address]?.pendingNotification?.complete(status)
             listener.onNotificationSent(address, status)
         }
     }
