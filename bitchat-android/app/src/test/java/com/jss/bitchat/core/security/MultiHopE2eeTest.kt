@@ -200,4 +200,86 @@ class MultiHopE2eeTest {
             network.stopAll()
         }
     }
+
+    @Test
+    fun `private group sync and group chat stay blind to non-member middle relay`() = runBlocking {
+        val network = SimulatedNetwork()
+        val peerA = PeerId("10101010101010101010101010101010") // Creator
+        val peerB = PeerId("20202020202020202020202020202020") // Non-member middle relay
+        val peerC = PeerId("30303030303030303030303030303030") // Group member
+
+        val keysA = MeshE2eeCrypto.generateKeyPair()
+        val keysB = MeshE2eeCrypto.generateKeyPair()
+        val keysC = MeshE2eeCrypto.generateKeyPair()
+
+        val nodeA = network.createNode(peerA)
+        val nodeB = network.createNode(peerB)
+        val nodeC = network.createNode(peerC)
+        network.startAll()
+
+        try {
+            network.createLink(peerA, peerB)
+            network.createLink(peerB, peerC)
+
+            val groupSync = MeshAppPayload.GroupSync(
+                groupId = "grp-e2ee9999",
+                title = "Secret Lab Squad",
+                avatarColor = "avatar-study",
+                creatorPeerHexId = peerA.value,
+                members = listOf(
+                    MeshAppPayload.GroupMemberPayload(peerA.value, "Shreya", "SH", "avatar-me"),
+                    MeshAppPayload.GroupMemberPayload(peerC.value, "Sanjay", "SA", "avatar-rohan")
+                ),
+                updatedAtEpochMs = 1_700_000_999_000L,
+                action = "create",
+                actorName = "Shreya"
+            )
+            val syncBox = MeshE2eeCrypto.encrypt(
+                myKeyPair = keysA,
+                recipientPublicKeyBase64 = keysC.publicKeyBase64,
+                senderPeerHex = peerA.value,
+                recipientPeerHex = peerC.value,
+                plaintext = MeshAppPayloadCodec.encode(groupSync)
+            )
+            val syncWire = MeshAppPayloadCodec.encode(
+                MeshAppPayload.EncryptedEnvelope(syncBox.senderPublicKeyBase64, syncBox.ivBase64, syncBox.ciphertextBase64)
+            )
+            assertThat(syncWire.toString(Charsets.UTF_8)).doesNotContain("Secret Lab Squad")
+
+            nodeA.router.sendMessage(peerC, syncWire)
+            network.runUntilIdle()
+
+            // Relay B forwarded the invite without delivering it locally and cannot decrypt it
+            assertThat(nodeB.recordedMeshEvents.filterIsInstance<MeshEvent.PacketRelayed>()).isNotEmpty()
+            assertThat(nodeB.recordedMeshEvents.filterIsInstance<MeshEvent.MessageDelivered>()).isEmpty()
+            try {
+                MeshE2eeCrypto.decrypt(
+                    myPrivateKeyBase64 = keysB.privateKeyBase64,
+                    senderPublicKeyBase64 = syncBox.senderPublicKeyBase64,
+                    senderPeerHex = peerA.value,
+                    recipientPeerHex = peerC.value,
+                    ivBase64 = syncBox.ivBase64,
+                    ciphertextBase64 = syncBox.ciphertextBase64
+                )
+                fail("Non-member relay B must never decrypt private GroupSync for C")
+            } catch (_: GeneralSecurityException) {
+                // Expected
+            }
+
+            // Member C decrypts the GroupSync intact
+            val deliveredSync = nodeC.recordedMeshEvents.filterIsInstance<MeshEvent.MessageDelivered>().single()
+            val rxEnv = MeshAppPayloadCodec.decode(deliveredSync.packet.payload) as MeshAppPayload.EncryptedEnvelope
+            val decrypted = MeshE2eeCrypto.decrypt(
+                myPrivateKeyBase64 = keysC.privateKeyBase64,
+                senderPublicKeyBase64 = rxEnv.senderPublicKeyBase64,
+                senderPeerHex = peerA.value,
+                recipientPeerHex = peerC.value,
+                ivBase64 = rxEnv.ivBase64,
+                ciphertextBase64 = rxEnv.ciphertextBase64
+            )
+            assertThat(MeshAppPayloadCodec.decode(decrypted)).isEqualTo(groupSync)
+        } finally {
+            network.stopAll()
+        }
+    }
 }

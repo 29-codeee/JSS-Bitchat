@@ -58,7 +58,34 @@ sealed interface MeshAppPayload {
         val sentAtEpochMs: Long,
         val attachmentTransferId: String? = null,
         val attachmentMimeType: String? = null,
-        val attachmentTotalChunks: Int = 0
+        val attachmentTotalChunks: Int = 0,
+        val clientMessageId: String? = null
+    ) : MeshAppPayload
+
+    @Serializable
+    data class GroupMemberPayload(
+        val peerHexId: String,
+        val fullName: String,
+        val initials: String,
+        val avatarColor: String
+    )
+
+    /**
+     * End-to-end encrypted private group synchronization payload sent pairwise
+     * to group members over the BLE mesh so intermediate relay phones cannot
+     * read group metadata or membership.
+     */
+    @Serializable
+    @SerialName("group_sync")
+    data class GroupSync(
+        val groupId: String,
+        val title: String,
+        val avatarColor: String = "avatar-study",
+        val creatorPeerHexId: String,
+        val members: List<GroupMemberPayload>,
+        val updatedAtEpochMs: Long,
+        val action: String = "create", // "create", "update", "rename", "leave"
+        val actorName: String = ""
     ) : MeshAppPayload
 
     @Serializable

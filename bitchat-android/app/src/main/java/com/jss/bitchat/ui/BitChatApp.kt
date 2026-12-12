@@ -366,6 +366,9 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                 ChatThreadScreen(
                     conversation = activeConversation,
                     messages = activeMessages,
+                    peers = peers,
+                    connectedPeerHexIds = connectedPeerHexIds,
+                    selfPeerHexId = selfProfile?.peerHexId,
                     isBleLive = activeConversation.peerHexId != null &&
                         activeConversation.peerHexId in connectedPeerHexIds,
                     onBack = viewModel::closeConversation,
@@ -377,6 +380,12 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                     },
                     onRenameConversation = { newName ->
                         viewModel.renameConversation(activeConversation.id, newName)
+                    },
+                    onAddGroupMembers = { memberHexIds ->
+                        viewModel.addMembersToGroup(activeConversation.id, memberHexIds)
+                    },
+                    onLeaveGroup = {
+                        viewModel.leaveGroup(activeConversation.id)
                     },
                     onRetryMessage = { msgId ->
                         viewModel.retryMessage(msgId)
@@ -393,6 +402,7 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                         connectedPeerHexIds = connectedPeerHexIds,
                         onSelectConversation = viewModel::openConversation,
                         onStartPeerChat = viewModel::openChatWithPeer,
+                        onCreateGroup = viewModel::createGroup,
                         onGoToMesh = { viewModel.selectTab(AppTab.MESH) }
                     )
 

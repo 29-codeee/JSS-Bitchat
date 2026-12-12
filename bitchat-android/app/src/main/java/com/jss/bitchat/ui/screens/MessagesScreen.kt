@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,14 +23,19 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PersonSearch
@@ -37,15 +43,19 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -61,10 +71,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.jss.bitchat.data.local.db.BitChatInitialData
 import com.jss.bitchat.data.local.db.ConversationEntity
+import com.jss.bitchat.data.local.db.GroupMemberItem
 import com.jss.bitchat.data.local.db.MessageEntity
 import com.jss.bitchat.data.local.db.PeerEntity
 import com.jss.bitchat.data.local.db.RelayHopItem
+import com.jss.bitchat.data.repository.BitChatRepository
 import com.jss.bitchat.ui.components.CampusAvatar
 import com.jss.bitchat.ui.components.EmptyStateBox
 import com.jss.bitchat.ui.theme.CampusBorder
@@ -81,6 +94,8 @@ import kotlinx.serialization.json.Json
 
 private val relayJson = Json { ignoreUnknownKeys = true }
 
+private enum class ConversationFilter { ALL, GROUPS, UNREAD }
+
 @Composable
 fun ConversationListScreen(
     conversations: List<ConversationEntity>,
@@ -88,15 +103,21 @@ fun ConversationListScreen(
     connectedPeerHexIds: Set<String>,
     onSelectConversation: (String) -> Unit,
     onStartPeerChat: (String) -> Unit,
+    onCreateGroup: (String, List<String>) -> Unit,
     onGoToMesh: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
-    var unreadOnly by remember { mutableStateOf(false) }
+    var activeFilter by remember { mutableStateOf(ConversationFilter.ALL) }
     var showFindPersonDialog by remember { mutableStateOf(false) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
 
-    val filtered = remember(conversations, searchQuery, unreadOnly) {
+    val filtered = remember(conversations, searchQuery, activeFilter) {
         conversations.filter { conv ->
-            val matchesFilter = !unreadOnly || conv.unread
+            val matchesFilter = when (activeFilter) {
+                ConversationFilter.ALL -> true
+                ConversationFilter.GROUPS -> conv.isGroup
+                ConversationFilter.UNREAD -> conv.unread
+            }
             val matchesQuery = searchQuery.isBlank() ||
                 conv.title.contains(searchQuery, ignoreCase = true) ||
                 conv.roleLabel.contains(searchQuery, ignoreCase = true) ||
@@ -145,9 +166,19 @@ fun ConversationListScreen(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
-                        selected = !unreadOnly,
-                        onClick = { unreadOnly = false },
+                        selected = activeFilter == ConversationFilter.ALL,
+                        onClick = { activeFilter = ConversationFilter.ALL },
                         label = { Text("All (${conversations.size})") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CampusGreenSoft,
+                            selectedLabelColor = CampusGreenHighlight
+                        )
+                    )
+                    val groupCount = conversations.count { it.isGroup }
+                    FilterChip(
+                        selected = activeFilter == ConversationFilter.GROUPS,
+                        onClick = { activeFilter = ConversationFilter.GROUPS },
+                        label = { Text("Groups ($groupCount)") },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = CampusGreenSoft,
                             selectedLabelColor = CampusGreenHighlight
@@ -155,8 +186,8 @@ fun ConversationListScreen(
                     )
                     val unreadCount = conversations.count { it.unread }
                     FilterChip(
-                        selected = unreadOnly,
-                        onClick = { unreadOnly = true },
+                        selected = activeFilter == ConversationFilter.UNREAD,
+                        onClick = { activeFilter = ConversationFilter.UNREAD },
                         label = { Text("Unread ($unreadCount)") },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = CampusGreenSoft,
@@ -170,13 +201,21 @@ fun ConversationListScreen(
 
             if (filtered.isEmpty() && matchingPeers.isEmpty()) {
                 EmptyStateBox(
-                    title = if (unreadOnly) "You're all caught up" else "No matching people or chats",
-                    subtitle = "Start BLE Mesh on both phones so nearby classmates' names appear automatically."
+                    title = when (activeFilter) {
+                        ConversationFilter.UNREAD -> "You're all caught up"
+                        ConversationFilter.GROUPS -> "No groups yet"
+                        ConversationFilter.ALL -> "No matching people or chats"
+                    },
+                    subtitle = if (activeFilter == ConversationFilter.GROUPS) {
+                        "Tap \"New group\" below to create a private encrypted group with nearby classmates."
+                    } else {
+                        "Start BLE Mesh on both phones so nearby classmates' names appear automatically."
+                    }
                 )
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 4.dp, bottom = 84.dp)
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 132.dp)
                 ) {
                     if (matchingPeers.isNotEmpty()) {
                         item {
@@ -238,15 +277,27 @@ fun ConversationListScreen(
             }
         }
 
-        FloatingActionButton(
-            onClick = { showFindPersonDialog = true },
-            containerColor = CampusGreen,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(16.dp)
+                .padding(16.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(Icons.Default.PersonSearch, contentDescription = "Find person by name")
+            SmallFloatingActionButton(
+                onClick = { showFindPersonDialog = true },
+                containerColor = CampusSurfaceElevated,
+                contentColor = CampusGreenHighlight
+            ) {
+                Icon(Icons.Default.PersonSearch, contentDescription = "Find person by name")
+            }
+            ExtendedFloatingActionButton(
+                onClick = { showCreateGroupDialog = true },
+                containerColor = CampusGreen,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                icon = { Icon(Icons.Default.GroupAdd, contentDescription = null) },
+                text = { Text("New group", fontWeight = FontWeight.SemiBold) }
+            )
         }
     }
 
@@ -264,6 +315,204 @@ fun ConversationListScreen(
             }
         )
     }
+
+    if (showCreateGroupDialog) {
+        CreateGroupDialog(
+            peers = peers,
+            connectedPeerHexIds = connectedPeerHexIds,
+            onDismiss = { showCreateGroupDialog = false },
+            onCreateGroup = { title, selectedHexes ->
+                showCreateGroupDialog = false
+                onCreateGroup(title, selectedHexes)
+            },
+            onGoToMesh = {
+                showCreateGroupDialog = false
+                onGoToMesh()
+            }
+        )
+    }
+}
+
+@Composable
+private fun CreateGroupDialog(
+    peers: List<PeerEntity>,
+    connectedPeerHexIds: Set<String>,
+    onDismiss: () -> Unit,
+    onCreateGroup: (String, List<String>) -> Unit,
+    onGoToMesh: () -> Unit
+) {
+    var groupName by remember { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedHexes by remember { mutableStateOf(setOf<String>()) }
+
+    val availablePeers = remember(peers, searchQuery) {
+        peers.filter { peer ->
+            peer.peerHexId != null && (
+                searchQuery.isBlank() ||
+                    peer.fullName.contains(searchQuery, ignoreCase = true) ||
+                    peer.roleLabel.contains(searchQuery, ignoreCase = true)
+                )
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CampusSurface,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Default.Groups, contentDescription = null, tint = CampusGreen)
+                Text("Create group", color = CampusInk)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = groupName,
+                    onValueChange = { if (it.length <= 50) groupName = it },
+                    label = { Text("Group name") },
+                    placeholder = { Text("e.g. CSE 6th Sem Lab", color = CampusMuted) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CampusGreen,
+                        unfocusedBorderColor = CampusBorder
+                    )
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "ADD PEOPLE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CampusMuted,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (selectedHexes.isEmpty()) {
+                            "0 selected"
+                        } else {
+                            "${selectedHexes.size} selected"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CampusGreenHighlight,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (peers.size > 3) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search classmates...", color = CampusMuted) },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = CampusMuted) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = CampusGreen,
+                            unfocusedBorderColor = CampusBorder
+                        )
+                    )
+                }
+
+                if (availablePeers.isEmpty()) {
+                    Text(
+                        text = if (peers.isEmpty()) {
+                            "No nearby BLE peers discovered yet. You can create the group now and add people once they connect, or open Mesh to discover peers."
+                        } else {
+                            "No peers match \"$searchQuery\"."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CampusMuted
+                    )
+                    if (peers.isEmpty()) {
+                        TextButton(onClick = onGoToMesh) {
+                            Text("Open Mesh tab →", color = CampusGreenHighlight)
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        availablePeers.forEach { peer ->
+                            val hex = peer.peerHexId ?: return@forEach
+                            val checked = hex in selectedHexes
+                            val isLive = hex in connectedPeerHexIds || peer.isBleConnected
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (checked) CampusGreenSoft else CampusSurfaceElevated)
+                                    .clickable {
+                                        selectedHexes = if (checked) selectedHexes - hex else selectedHexes + hex
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        selectedHexes = if (isChecked) selectedHexes + hex else selectedHexes - hex
+                                    },
+                                    colors = CheckboxDefaults.colors(checkedColor = CampusGreen)
+                                )
+                                CampusAvatar(
+                                    initials = peer.initials,
+                                    colorToken = peer.avatarColor,
+                                    size = 32.dp,
+                                    showOnlineDot = isLive
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = peer.fullName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = CampusInk,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${peer.roleLabel} · ${if (isLive) "BLE ready" else "Offline"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CampusMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onCreateGroup(groupName, selectedHexes.toList()) },
+                enabled = groupName.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = CampusGreen)
+            ) {
+                Text(
+                    if (selectedHexes.isEmpty()) "Create"
+                    else "Create (${selectedHexes.size + 1})"
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = CampusMuted)
+            }
+        }
+    )
 }
 
 @Composable
@@ -398,7 +647,21 @@ private fun ConversationRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (isBleLive) {
+                    if (conversation.isGroup) {
+                        Text(
+                            text = if (conversation.id == BitChatInitialData.CAMPUS_BROADCAST_ID) {
+                                "BROADCAST"
+                            } else {
+                                "GROUP · ${conversation.memberCount}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CampusGreenHighlight,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(CampusGreenSoft)
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    } else if (isBleLive) {
                         Text(
                             text = "BLE",
                             style = MaterialTheme.typography.labelSmall,
@@ -449,18 +712,29 @@ private fun ConversationRow(
 fun ChatThreadScreen(
     conversation: ConversationEntity,
     messages: List<MessageEntity>,
+    peers: List<PeerEntity> = emptyList(),
+    connectedPeerHexIds: Set<String> = emptySet(),
+    selfPeerHexId: String? = null,
     isBleLive: Boolean,
     onBack: () -> Unit,
     onSendMessage: (String, Uri?) -> Unit,
     onOpenAttachment: (String?) -> Unit = {},
     onRenameConversation: (String) -> Unit = {},
+    onAddGroupMembers: (List<String>) -> Unit = {},
+    onLeaveGroup: () -> Unit = {},
     onRetryMessage: (Long) -> Unit = {},
     onStartVoiceCall: ((String) -> Unit)? = null
 ) {
     var draftText by remember { mutableStateOf("") }
     var showDetailsDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showAddMembersDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val isCustomGroup = conversation.isGroup && conversation.id != BitChatInitialData.CAMPUS_BROADCAST_ID
+    val groupMembers = remember(conversation.memberListJson) {
+        runCatching { relayJson.decodeFromString<List<GroupMemberItem>>(conversation.memberListJson) }
+            .getOrDefault(emptyList())
+    }
 
     val attachLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -522,13 +796,30 @@ fun ChatThreadScreen(
                         )
                     }
                 }
-                if (!conversation.isGroup) {
+                if (isCustomGroup) {
+                    IconButton(onClick = { showAddMembersDialog = true }) {
+                        Icon(
+                            Icons.Default.GroupAdd,
+                            contentDescription = "Add people to group",
+                            tint = CampusGreen
+                        )
+                    }
+                }
+                if (!conversation.isGroup || isCustomGroup) {
                     IconButton(onClick = { showRenameDialog = true }) {
-                        Icon(Icons.Default.Edit, contentDescription = "Rename contact", tint = CampusGreen)
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = if (isCustomGroup) "Rename group" else "Rename contact",
+                            tint = CampusGreen
+                        )
                     }
                 }
                 IconButton(onClick = { showDetailsDialog = true }) {
-                    Icon(Icons.Default.Info, contentDescription = "Relay path details", tint = CampusMuted)
+                    Icon(
+                        if (isCustomGroup) Icons.Default.Groups else Icons.Default.Info,
+                        contentDescription = if (isCustomGroup) "Group members & details" else "Relay path details",
+                        tint = CampusMuted
+                    )
                 }
             }
         }
@@ -577,6 +868,7 @@ fun ChatThreadScreen(
                 MessageItemView(
                     message = msg,
                     conversation = conversation,
+                    groupMembers = groupMembers,
                     onOpenAttachment = onOpenAttachment,
                     onRetryMessage = onRetryMessage
                 )
@@ -648,7 +940,35 @@ fun ChatThreadScreen(
     if (showDetailsDialog) {
         RelayDetailsDialog(
             conversation = conversation,
-            onDismiss = { showDetailsDialog = false }
+            groupMembers = groupMembers,
+            connectedPeerHexIds = connectedPeerHexIds,
+            selfPeerHexId = selfPeerHexId,
+            isCustomGroup = isCustomGroup,
+            onDismiss = { showDetailsDialog = false },
+            onAddMembersClick = {
+                showDetailsDialog = false
+                showAddMembersDialog = true
+            },
+            onLeaveGroup = {
+                showDetailsDialog = false
+                onLeaveGroup()
+            }
+        )
+    }
+
+    if (showAddMembersDialog && isCustomGroup) {
+        val existingHexes = remember(groupMembers, selfPeerHexId) {
+            (groupMembers.map { it.peerHexId } + listOfNotNull(selfPeerHexId)).toSet()
+        }
+        AddGroupMembersDialog(
+            groupTitle = conversation.title,
+            peers = peers.filter { it.peerHexId != null && it.peerHexId !in existingHexes },
+            connectedPeerHexIds = connectedPeerHexIds,
+            onDismiss = { showAddMembersDialog = false },
+            onConfirmAdd = { selected ->
+                showAddMembersDialog = false
+                onAddGroupMembers(selected)
+            }
         )
     }
 
@@ -657,12 +977,12 @@ fun ChatThreadScreen(
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
             containerColor = CampusSurface,
-            title = { Text("Rename contact", color = CampusInk) },
+            title = { Text(if (isCustomGroup) "Rename group" else "Rename contact", color = CampusInk) },
             text = {
                 OutlinedTextField(
                     value = editedName,
                     onValueChange = { if (it.length <= 50) editedName = it },
-                    label = { Text("Display name") },
+                    label = { Text(if (isCustomGroup) "Group name" else "Display name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -696,6 +1016,7 @@ fun ChatThreadScreen(
 private fun MessageItemView(
     message: MessageEntity,
     conversation: ConversationEntity,
+    groupMembers: List<GroupMemberItem>,
     onOpenAttachment: (String?) -> Unit,
     onRetryMessage: (Long) -> Unit
 ) {
@@ -752,9 +1073,26 @@ private fun MessageItemView(
                 verticalAlignment = Alignment.Bottom
             ) {
                 if (!isMine) {
+                    val memberMatch = if (conversation.isGroup) {
+                        groupMembers.firstOrNull { it.peerHexId == message.senderId }
+                    } else {
+                        null
+                    }
+                    val avatarInitials = memberMatch?.initials
+                        ?: if (conversation.isGroup && !message.senderName.isNullOrBlank()) {
+                            BitChatRepository.computeInitials(message.senderName)
+                        } else {
+                            conversation.initials
+                        }
+                    val avatarColor = memberMatch?.avatarColor
+                        ?: if (conversation.isGroup && !message.senderId.isNullOrBlank()) {
+                            BitChatRepository.avatarColorForPeer(message.senderId)
+                        } else {
+                            conversation.avatarColor
+                        }
                     CampusAvatar(
-                        initials = conversation.initials,
-                        colorToken = conversation.avatarColor,
+                        initials = avatarInitials,
+                        colorToken = avatarColor,
                         size = 28.dp
                     )
                     Spacer(modifier = Modifier.width(8.dp))
@@ -870,9 +1208,103 @@ private fun MessageItemView(
 }
 
 @Composable
+private fun AddGroupMembersDialog(
+    groupTitle: String,
+    peers: List<PeerEntity>,
+    connectedPeerHexIds: Set<String>,
+    onDismiss: () -> Unit,
+    onConfirmAdd: (List<String>) -> Unit
+) {
+    var selectedHexes by remember { mutableStateOf(setOf<String>()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CampusSurface,
+        title = { Text("Add people to $groupTitle", color = CampusInk) },
+        text = {
+            if (peers.isEmpty()) {
+                Text(
+                    text = "All discovered BLE peers are already in this group. Connect more devices on the Mesh tab to add them here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CampusMuted
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    peers.forEach { peer ->
+                        val hex = peer.peerHexId ?: return@forEach
+                        val checked = hex in selectedHexes
+                        val isLive = hex in connectedPeerHexIds || peer.isBleConnected
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (checked) CampusGreenSoft else CampusSurfaceElevated)
+                                .clickable {
+                                    selectedHexes = if (checked) selectedHexes - hex else selectedHexes + hex
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    selectedHexes = if (isChecked) selectedHexes + hex else selectedHexes - hex
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = CampusGreen)
+                            )
+                            CampusAvatar(
+                                initials = peer.initials,
+                                colorToken = peer.avatarColor,
+                                size = 32.dp,
+                                showOnlineDot = isLive
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(peer.fullName, fontWeight = FontWeight.SemiBold, color = CampusInk)
+                                Text(
+                                    text = "${peer.roleLabel} · ${if (isLive) "BLE ready" else "Offline"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CampusMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmAdd(selectedHexes.toList()) },
+                enabled = selectedHexes.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = CampusGreen)
+            ) {
+                Text("Add (${selectedHexes.size})")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = CampusMuted)
+            }
+        }
+    )
+}
+
+@Composable
 private fun RelayDetailsDialog(
     conversation: ConversationEntity,
-    onDismiss: () -> Unit
+    groupMembers: List<GroupMemberItem>,
+    connectedPeerHexIds: Set<String>,
+    selfPeerHexId: String?,
+    isCustomGroup: Boolean,
+    onDismiss: () -> Unit,
+    onAddMembersClick: () -> Unit,
+    onLeaveGroup: () -> Unit
 ) {
     val hops = remember(conversation.relayHopsJson) {
         runCatching { relayJson.decodeFromString<List<RelayHopItem>>(conversation.relayHopsJson) }
@@ -882,9 +1314,14 @@ private fun RelayDetailsDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CampusSurface,
-        title = { Text("Conversation details", color = CampusInk) },
+        title = { Text(if (isCustomGroup) "Group details" else "Conversation details", color = CampusInk) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -892,53 +1329,128 @@ private fun RelayDetailsDialog(
                     CampusAvatar(conversation.initials, conversation.avatarColor, size = 46.dp)
                     Column {
                         Text(conversation.title, fontWeight = FontWeight.Bold, color = CampusInk)
-                        Text(conversation.roleLabel, style = MaterialTheme.typography.bodySmall, color = CampusMuted)
+                        Text(conversation.statusLabel, style = MaterialTheme.typography.bodySmall, color = CampusMuted)
                     }
                 }
 
                 HorizontalDivider(color = CampusBorder)
 
-                Text(
-                    text = "RELAY PATH",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = CampusMuted,
-                    fontWeight = FontWeight.Bold
-                )
-                if (hops.isEmpty()) {
-                    Text(conversation.relaySummary, style = MaterialTheme.typography.bodySmall, color = CampusInk)
-                } else {
-                    hops.forEachIndexed { idx, hop ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "${idx + 1}.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = CampusGreen
+                if (isCustomGroup) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "MEMBERS (${groupMembers.size.coerceAtLeast(conversation.memberCount)})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CampusMuted,
+                            fontWeight = FontWeight.Bold
+                        )
+                        TextButton(onClick = onAddMembersClick) {
+                            Icon(
+                                Icons.Default.GroupAdd,
+                                contentDescription = null,
+                                tint = CampusGreenHighlight,
+                                modifier = Modifier.size(16.dp)
                             )
-                            Text(
-                                text = if (hop.isRelay) "${hop.name} (relay)" else hop.name,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CampusInk
-                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add people", color = CampusGreenHighlight)
                         }
                     }
-                }
+                    if (groupMembers.isEmpty()) {
+                        Text(conversation.roleLabel, style = MaterialTheme.typography.bodySmall, color = CampusInk)
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            groupMembers.forEach { member ->
+                                val isMe = member.peerHexId == selfPeerHexId
+                                val isOnline = isMe || member.peerHexId in connectedPeerHexIds
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    CampusAvatar(
+                                        initials = member.initials,
+                                        colorToken = member.avatarColor,
+                                        size = 32.dp,
+                                        showOnlineDot = isOnline
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isMe) "${member.fullName} (You)" else member.fullName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = CampusInk
+                                        )
+                                        Text(
+                                            text = if (isMe) "This device" else if (isOnline) "BLE mesh ready" else "Offline · syncs on connect",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isOnline) CampusGreenHighlight else CampusMuted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
 
-                conversation.peerHexId?.let { hex ->
                     HorizontalDivider(color = CampusBorder)
+                    OutlinedButton(
+                        onClick = onLeaveGroup,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ExitToApp,
+                            contentDescription = null,
+                            tint = CampusErrorText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Leave group", color = CampusErrorText)
+                    }
+                } else {
                     Text(
-                        text = "PEER ID",
+                        text = "RELAY PATH",
                         style = MaterialTheme.typography.labelSmall,
                         color = CampusMuted,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = hex,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CampusGreenHighlight
-                    )
+                    if (hops.isEmpty()) {
+                        Text(conversation.relaySummary, style = MaterialTheme.typography.bodySmall, color = CampusInk)
+                    } else {
+                        hops.forEachIndexed { idx, hop ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "${idx + 1}.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CampusGreen
+                                )
+                                Text(
+                                    text = if (hop.isRelay) "${hop.name} (relay)" else hop.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CampusInk
+                                )
+                            }
+                        }
+                    }
+
+                    conversation.peerHexId?.let { hex ->
+                        HorizontalDivider(color = CampusBorder)
+                        Text(
+                            text = "PEER ID",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CampusMuted,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = hex,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CampusGreenHighlight
+                        )
+                    }
                 }
             }
         },

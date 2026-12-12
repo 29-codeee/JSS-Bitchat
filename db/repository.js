@@ -255,19 +255,22 @@ export function createRepository(db) {
                 c.is_group, c.member_count, c.unread, c.last_message_preview,
                 c.display_time, c.relay_summary
          FROM conversations c
-         WHERE c.is_group = TRUE
-            OR $1::TEXT IS NULL
-            OR EXISTS (
-              SELECT 1 FROM conversation_members cm
-              WHERE cm.conversation_id = c.id AND cm.user_id = $1
+         WHERE c.id = 'campus-broadcast'
+            OR (
+              $1::TEXT IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM conversation_members cm
+                WHERE cm.conversation_id = c.id AND cm.user_id = $1
+              )
             )
          ORDER BY c.last_activity_at DESC, c.id ASC`,
         [currentUserId]
       ),
       db.query(
-        `SELECT cm.conversation_id, u.id, u.full_name, u.initials, u.avatar_color, u.role_label, u.status_label
+        `SELECT cm.conversation_id, cm.member_role, u.id, u.full_name, u.initials, u.avatar_color, u.role_label, u.status_label
          FROM conversation_members cm
-         JOIN users u ON u.id = cm.user_id`
+         JOIN users u ON u.id = cm.user_id
+         ORDER BY CASE cm.member_role WHEN 'admin' THEN 0 ELSE 1 END, u.full_name ASC`
       ),
       db.query(
         `SELECT conversation_id, hop_order, user_id, display_name, initials, avatar_style, is_relay
@@ -328,7 +331,16 @@ export function createRepository(db) {
         role: otherMember ? otherMember.role_label : c.role_label,
         status: otherMember ? otherMember.status_label : c.status_label,
         group: Boolean(c.is_group),
-        memberCount: Number(c.member_count),
+        memberCount: c.is_group && members.length ? members.length : Number(c.member_count),
+        members: members.map((m) => ({
+          id: m.id,
+          name: m.full_name,
+          initials: m.initials,
+          color: m.avatar_color,
+          role: m.role_label,
+          status: m.status_label,
+          memberRole: m.member_role,
+        })),
         unread: Boolean(c.unread),
         preview: c.last_message_preview,
         time: c.display_time,
@@ -390,30 +402,216 @@ export function createRepository(db) {
         error.statusCode = 400;
         throw error;
       }
-      const uniqueMembers = Array.from(new Set([currentUserId, ...(Array.isArray(memberIds) ? memberIds : [])]));
+      const requestedIds = Array.from(
+        new Set([currentUserId, ...(Array.isArray(memberIds) ? memberIds.map((id) => String(id).trim()).filter(Boolean) : [])])
+      );
+      const validUsersRes = await client.query(
+        `SELECT id, full_name FROM users WHERE id = ANY($1::TEXT[])`,
+        [requestedIds]
+      );
+      const validIds = validUsersRes.rows.map((u) => u.id);
+      if (!validIds.includes(currentUserId)) {
+        const error = new Error("Creator profile not found — please sign in again");
+        error.statusCode = 400;
+        throw error;
+      }
+      const creatorName = validUsersRes.rows.find((u) => u.id === currentUserId)?.full_name || "A member";
+      const memberCount = validIds.length;
       const convId = `grp-${crypto.randomUUID().slice(0, 10)}`;
+      const displayTime = formatShortTime();
       await client.query(
         `INSERT INTO conversations (id, title, initials, avatar_color, role_label, status_label, is_group, member_count, unread, last_message_preview, display_time, relay_summary)
-         VALUES ($1, $2, $3, 'avatar-study', $4, $5, TRUE, $6, FALSE, 'Group created', 'Just now', 'Group mesh broadcast channel')`,
+         VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, FALSE, $8, $9, $10)`,
         [
           convId,
           cleanTitle,
           computeInitials(cleanTitle),
-          `Group · ${uniqueMembers.length} member${uniqueMembers.length === 1 ? "" : "s"}`,
-          `${uniqueMembers.length} member${uniqueMembers.length === 1 ? "" : "s"}`,
-          uniqueMembers.length,
+          pickAvatarColor(convId),
+          `Private group · ${memberCount} member${memberCount === 1 ? "" : "s"}`,
+          `${memberCount} member${memberCount === 1 ? "" : "s"}`,
+          memberCount,
+          `${creatorName} created the group`,
+          displayTime,
+          `Private group · ${memberCount} member${memberCount === 1 ? "" : "s"}`,
         ]
       );
-      for (const uid of uniqueMembers) {
+      for (const uid of validIds) {
         await client.query(
           `INSERT INTO conversation_members (conversation_id, user_id, member_role)
-           SELECT $1, id, CASE WHEN id = $2 THEN 'admin' ELSE 'member' END
-           FROM users WHERE id = $3
+           VALUES ($1, $2, $3)
            ON CONFLICT DO NOTHING`,
-          [convId, currentUserId, uid]
+          [convId, uid, uid === currentUserId ? "admin" : "member"]
         );
       }
-      return { id: convId, created: true };
+      await client.query(
+        `INSERT INTO messages (conversation_id, entry_type, relay_label, display_time)
+         VALUES ($1, 'relay_notice', $2, $3)`,
+        [convId, `${creatorName} created "${cleanTitle}" (${memberCount} member${memberCount === 1 ? "" : "s"})`, displayTime]
+      );
+      return { id: convId, created: true, memberCount };
+    });
+  }
+
+  async function addGroupMembers(conversationId, { memberIds = [], actorUserId = null } = {}) {
+    if (conversationId === "campus-broadcast") {
+      const error = new Error("Cannot manually edit campus broadcast membership");
+      error.statusCode = 400;
+      throw error;
+    }
+    const cleanIds = Array.from(
+      new Set((Array.isArray(memberIds) ? memberIds : []).map((id) => String(id).trim()).filter(Boolean))
+    );
+    if (!cleanIds.length) {
+      const error = new Error("Select at least one person to add");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    return db.withTransaction(async (client) => {
+      const convRes = await client.query(
+        `SELECT id, title, is_group FROM conversations WHERE id = $1`,
+        [conversationId]
+      );
+      const conv = convRes.rows[0];
+      if (!conv) return null;
+      if (!conv.is_group) {
+        const error = new Error("Cannot add members to a direct conversation");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const validUsersRes = await client.query(
+        `SELECT id, full_name FROM users WHERE id = ANY($1::TEXT[])`,
+        [cleanIds]
+      );
+      const addedNames = [];
+      for (const u of validUsersRes.rows) {
+        const ins = await client.query(
+          `INSERT INTO conversation_members (conversation_id, user_id, member_role)
+           VALUES ($1, $2, 'member')
+           ON CONFLICT (conversation_id, user_id) DO NOTHING
+           RETURNING user_id`,
+          [conversationId, u.id]
+        );
+        if (ins.rows.length) addedNames.push(u.full_name);
+      }
+
+      const countRes = await client.query(
+        `SELECT COUNT(*)::INT AS cnt FROM conversation_members WHERE conversation_id = $1`,
+        [conversationId]
+      );
+      const memberCount = Math.max(1, countRes.rows[0]?.cnt || 1);
+      const displayTime = formatShortTime();
+
+      if (addedNames.length) {
+        const actorRes = actorUserId
+          ? await client.query(`SELECT full_name FROM users WHERE id = $1`, [actorUserId])
+          : { rows: [] };
+        const actorName = actorRes.rows[0]?.full_name || "A member";
+        const notice = `${actorName} added ${addedNames.join(", ")}`;
+        await client.query(
+          `INSERT INTO messages (conversation_id, entry_type, relay_label, display_time)
+           VALUES ($1, 'relay_notice', $2, $3)`,
+          [conversationId, notice, displayTime]
+        );
+        await client.query(
+          `UPDATE conversations
+           SET member_count = $2,
+               role_label = $3,
+               status_label = $4,
+               relay_summary = $3,
+               last_message_preview = $5,
+               display_time = $6,
+               last_activity_at = NOW()
+           WHERE id = $1`,
+          [
+            conversationId,
+            memberCount,
+            `Private group · ${memberCount} member${memberCount === 1 ? "" : "s"}`,
+            `${memberCount} member${memberCount === 1 ? "" : "s"}`,
+            notice,
+            displayTime,
+          ]
+        );
+      }
+
+      return { id: conversationId, addedCount: addedNames.length, memberCount };
+    });
+  }
+
+  async function removeGroupMember(conversationId, targetUserId, { actorUserId = null } = {}) {
+    if (conversationId === "campus-broadcast") {
+      const error = new Error("Cannot leave the campus broadcast channel");
+      error.statusCode = 400;
+      throw error;
+    }
+
+    return db.withTransaction(async (client) => {
+      const convRes = await client.query(
+        `SELECT id, title, is_group FROM conversations WHERE id = $1`,
+        [conversationId]
+      );
+      const conv = convRes.rows[0];
+      if (!conv) return null;
+      if (!conv.is_group) {
+        const error = new Error("Cannot remove members from a direct conversation");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const targetRes = await client.query(`SELECT full_name FROM users WHERE id = $1`, [targetUserId]);
+      const targetName = targetRes.rows[0]?.full_name || "A member";
+
+      const delRes = await client.query(
+        `DELETE FROM conversation_members
+         WHERE conversation_id = $1 AND user_id = $2
+         RETURNING user_id`,
+        [conversationId, targetUserId]
+      );
+      if (!delRes.rows.length) {
+        return { id: conversationId, removed: false };
+      }
+
+      const countRes = await client.query(
+        `SELECT COUNT(*)::INT AS cnt FROM conversation_members WHERE conversation_id = $1`,
+        [conversationId]
+      );
+      const remaining = countRes.rows[0]?.cnt || 0;
+      if (remaining === 0) {
+        await client.query(`DELETE FROM conversations WHERE id = $1`, [conversationId]);
+        return { id: conversationId, removed: true, memberCount: 0, deletedGroup: true };
+      }
+
+      const displayTime = formatShortTime();
+      const notice =
+        actorUserId && actorUserId !== targetUserId
+          ? `${targetName} was removed from the group`
+          : `${targetName} left the group`;
+      await client.query(
+        `INSERT INTO messages (conversation_id, entry_type, relay_label, display_time)
+         VALUES ($1, 'relay_notice', $2, $3)`,
+        [conversationId, notice, displayTime]
+      );
+      await client.query(
+        `UPDATE conversations
+         SET member_count = $2,
+             role_label = $3,
+             status_label = $4,
+             relay_summary = $3,
+             last_message_preview = $5,
+             display_time = $6,
+             last_activity_at = NOW()
+         WHERE id = $1`,
+        [
+          conversationId,
+          remaining,
+          `Private group · ${remaining} member${remaining === 1 ? "" : "s"}`,
+          `${remaining} member${remaining === 1 ? "" : "s"}`,
+          notice,
+          displayTime,
+        ]
+      );
+      return { id: conversationId, removed: true, memberCount: remaining, deletedGroup: false };
     });
   }
 
@@ -891,14 +1089,13 @@ export function createRepository(db) {
       listTransfers(currentUserId),
     ]);
 
+    const allowedConvIds = new Set(people.map((c) => c.id));
     const messagesByPerson = {};
     for (const conv of people) {
       messagesByPerson[conv.id] = [];
     }
     for (const row of allMessagesRes.rows) {
-      if (!messagesByPerson[row.conversation_id]) {
-        messagesByPerson[row.conversation_id] = [];
-      }
+      if (!allowedConvIds.has(row.conversation_id)) continue;
       messagesByPerson[row.conversation_id].push(mapMessageRow(row));
     }
 
@@ -925,6 +1122,8 @@ export function createRepository(db) {
     syncMeshPeer,
     listConversations,
     createConversation,
+    addGroupMembers,
+    removeGroupMember,
     markConversationRead,
     listMessages,
     createMessage,

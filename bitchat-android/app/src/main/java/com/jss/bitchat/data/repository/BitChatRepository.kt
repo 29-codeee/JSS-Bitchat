@@ -24,6 +24,7 @@ import com.jss.bitchat.data.local.db.BitChatDao
 import com.jss.bitchat.data.local.db.BitChatInitialData
 import com.jss.bitchat.data.local.db.ConversationEntity
 import com.jss.bitchat.data.local.db.FileTransferEntity
+import com.jss.bitchat.data.local.db.GroupMemberItem
 import com.jss.bitchat.data.local.db.MessageEntity
 import com.jss.bitchat.data.local.db.PeerEntity
 import com.jss.bitchat.data.local.db.RelayHopItem
@@ -141,6 +142,7 @@ class BitChatRepository @Inject constructor(
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
     private val incomingBuffers = ConcurrentHashMap<String, IncomingChunkBuffer>()
     private val earlyAcks = ConcurrentHashMap.newKeySet<String>()
+    private val groupPacketToMessageId = ConcurrentHashMap<String, Long>()
     private val lastProfileReplyAt = ConcurrentHashMap<String, Long>()
     private val syncedRemoteIdsByPeer = ConcurrentHashMap<String, MutableSet<String>>()
 
@@ -232,6 +234,7 @@ class BitChatRepository @Inject constructor(
     }
 
     suspend fun renamePeerOrConversation(conversationId: String, newName: String): ActionResult {
+        ensureInitialized()
         val cleanName = newName.trim()
         if (cleanName.isEmpty()) return ActionResult.Error("Name cannot be empty")
         val conv = dao.getConversationById(conversationId)
@@ -243,7 +246,238 @@ class BitChatRepository @Inject constructor(
                 dao.upsertPeer(peer.copy(fullName = cleanName, initials = initials))
             }
         }
+        if (isCustomPrivateGroup(conv)) {
+            val self = dao.getSelfUser()
+            val localPeer = session.getOrCreateLocalPeerId()
+            val members = parseGroupMembers(conv.memberListJson)
+            val now = System.currentTimeMillis()
+            dao.insertMessage(
+                MessageEntity(
+                    conversationId = conversationId,
+                    entryType = "relay_notice",
+                    relayLabel = "${self?.fullName ?: "You"} renamed the group to \"$cleanName\"",
+                    createdAt = now
+                )
+            )
+            sendGroupSyncToMembers(
+                groupId = conv.id,
+                title = cleanName,
+                avatarColor = conv.avatarColor,
+                creatorPeerHexId = localPeer.value,
+                members = members,
+                updatedAtEpochMs = now,
+                action = "rename",
+                actorName = self?.fullName ?: "You",
+                targetPeerHexes = members.map { it.peerHexId }.filter { it != localPeer.value }
+            )
+        }
         return ActionResult.Success("Renamed to $cleanName")
+    }
+
+    suspend fun createGroup(title: String, memberPeerHexIds: List<String>): Pair<String?, ActionResult> {
+        ensureInitialized()
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return null to ActionResult.Error("Enter a group name")
+        val self = dao.getSelfUser()
+            ?: return null to ActionResult.Error("Complete your profile setup first")
+        val localPeer = session.getOrCreateLocalPeerId()
+
+        val members = mutableListOf(
+            GroupMemberItem(
+                peerHexId = localPeer.value,
+                fullName = self.fullName,
+                initials = self.initials,
+                avatarColor = self.avatarColor
+            )
+        )
+        val seenHexes = mutableSetOf(localPeer.value)
+        for (rawHex in memberPeerHexIds) {
+            val hex = rawHex.trim().lowercase(Locale.ROOT)
+            if (hex.isEmpty() || !seenHexes.add(hex)) continue
+            val peer = dao.getPeerByHexId(hex)
+            val shortTag = hex.take(6).uppercase(Locale.ROOT)
+            members.add(
+                GroupMemberItem(
+                    peerHexId = hex,
+                    fullName = peer?.fullName ?: "Peer $shortTag",
+                    initials = peer?.initials ?: shortTag.take(2),
+                    avatarColor = peer?.avatarColor ?: avatarColorForPeer(hex)
+                )
+            )
+        }
+
+        val now = System.currentTimeMillis()
+        val groupId = "grp-${UUID.randomUUID().toString().take(8)}"
+        val initials = computeInitials(cleanTitle)
+        val color = avatarColorForPeer(groupId)
+        val membersJson = encodeGroupMembers(members)
+        val roleText = formatGroupMemberNames(members)
+
+        dao.upsertConversation(
+            ConversationEntity(
+                id = groupId,
+                peerHexId = null,
+                title = cleanTitle,
+                initials = initials,
+                avatarColor = color,
+                roleLabel = roleText,
+                statusLabel = groupStatusLabel(members.size),
+                isGroup = true,
+                memberCount = members.size,
+                unread = false,
+                lastMessagePreview = "Group created · ${members.size} member${if (members.size == 1) "" else "s"}",
+                displayTime = formatShortTime(now),
+                relaySummary = groupRelaySummary(members.size),
+                relayHopsJson = json.encodeToString(
+                    members.map { RelayHopItem(it.fullName, it.initials, isRelay = false) }
+                ),
+                memberListJson = membersJson,
+                lastActivityAt = now
+            )
+        )
+
+        dao.insertMessage(
+            MessageEntity(
+                conversationId = groupId,
+                entryType = "relay_notice",
+                relayLabel = "${self.fullName} created group \"$cleanTitle\" (${members.size} member${if (members.size == 1) "" else "s"})",
+                createdAt = now
+            )
+        )
+
+        val otherHexes = members.map { it.peerHexId }.filter { it != localPeer.value }
+        val sentCount = sendGroupSyncToMembers(
+            groupId = groupId,
+            title = cleanTitle,
+            avatarColor = color,
+            creatorPeerHexId = localPeer.value,
+            members = members,
+            updatedAtEpochMs = now,
+            action = "create",
+            actorName = self.fullName,
+            targetPeerHexes = otherHexes
+        )
+        recordActivity("Group created", "\"$cleanTitle\" (${members.size} members, synced to $sentCount)")
+
+        val msg = when {
+            otherHexes.isEmpty() -> "Created \"$cleanTitle\" — add people anytime from group info"
+            sentCount == otherHexes.size -> "Created \"$cleanTitle\" and invited $sentCount classmate${if (sentCount == 1) "" else "s"} (E2EE)"
+            sentCount > 0 -> "Created \"$cleanTitle\" · invited $sentCount/${otherHexes.size} now, rest will sync on BLE connect"
+            else -> "Created \"$cleanTitle\" · invites will sync automatically when members connect"
+        }
+        return groupId to ActionResult.Success(msg)
+    }
+
+    suspend fun addMembersToGroup(conversationId: String, newPeerHexIds: List<String>): ActionResult {
+        ensureInitialized()
+        val conv = dao.getConversationById(conversationId)
+            ?: return ActionResult.Error("Group not found")
+        if (!isCustomPrivateGroup(conv)) {
+            return ActionResult.Error("Cannot modify members of this conversation")
+        }
+        val self = dao.getSelfUser()
+            ?: return ActionResult.Error("Complete your profile setup first")
+        val localPeer = session.getOrCreateLocalPeerId()
+
+        val existingMembers = parseGroupMembers(conv.memberListJson).toMutableList()
+        val seen = existingMembers.map { it.peerHexId }.toMutableSet()
+        if (seen.add(localPeer.value)) {
+            existingMembers.add(
+                0,
+                GroupMemberItem(localPeer.value, self.fullName, self.initials, self.avatarColor)
+            )
+        }
+
+        val addedNames = mutableListOf<String>()
+        for (rawHex in newPeerHexIds) {
+            val hex = rawHex.trim().lowercase(Locale.ROOT)
+            if (hex.isEmpty() || !seen.add(hex)) continue
+            val peer = dao.getPeerByHexId(hex)
+            val shortTag = hex.take(6).uppercase(Locale.ROOT)
+            val displayName = peer?.fullName ?: "Peer $shortTag"
+            existingMembers.add(
+                GroupMemberItem(
+                    peerHexId = hex,
+                    fullName = displayName,
+                    initials = peer?.initials ?: shortTag.take(2),
+                    avatarColor = peer?.avatarColor ?: avatarColorForPeer(hex)
+                )
+            )
+            addedNames.add(displayName)
+        }
+
+        if (addedNames.isEmpty()) {
+            return ActionResult.Error("Selected people are already in this group")
+        }
+
+        val now = System.currentTimeMillis()
+        dao.upsertConversation(
+            conv.copy(
+                memberCount = existingMembers.size,
+                memberListJson = encodeGroupMembers(existingMembers),
+                roleLabel = formatGroupMemberNames(existingMembers),
+                statusLabel = groupStatusLabel(existingMembers.size),
+                relaySummary = groupRelaySummary(existingMembers.size),
+                relayHopsJson = json.encodeToString(
+                    existingMembers.map { RelayHopItem(it.fullName, it.initials, isRelay = false) }
+                ),
+                lastActivityAt = now
+            )
+        )
+        dao.insertMessage(
+            MessageEntity(
+                conversationId = conversationId,
+                entryType = "relay_notice",
+                relayLabel = "${self.fullName} added ${addedNames.joinToString(", ")}",
+                createdAt = now
+            )
+        )
+
+        val otherHexes = existingMembers.map { it.peerHexId }.filter { it != localPeer.value }
+        sendGroupSyncToMembers(
+            groupId = conv.id,
+            title = conv.title,
+            avatarColor = conv.avatarColor,
+            creatorPeerHexId = localPeer.value,
+            members = existingMembers,
+            updatedAtEpochMs = now,
+            action = "update",
+            actorName = self.fullName,
+            targetPeerHexes = otherHexes
+        )
+        recordActivity("Group updated", "Added ${addedNames.joinToString(", ")} to ${conv.title}")
+        return ActionResult.Success("Added ${addedNames.joinToString(", ")} to ${conv.title}")
+    }
+
+    suspend fun leaveGroup(conversationId: String): ActionResult {
+        ensureInitialized()
+        val conv = dao.getConversationById(conversationId)
+            ?: return ActionResult.Error("Group not found")
+        if (!isCustomPrivateGroup(conv)) {
+            return ActionResult.Error("Cannot leave the campus broadcast channel")
+        }
+        val self = dao.getSelfUser()
+        val localPeer = session.getOrCreateLocalPeerId()
+        val remaining = parseGroupMembers(conv.memberListJson)
+            .filter { it.peerHexId != localPeer.value }
+
+        if (remaining.isNotEmpty()) {
+            sendGroupSyncToMembers(
+                groupId = conv.id,
+                title = conv.title,
+                avatarColor = conv.avatarColor,
+                creatorPeerHexId = localPeer.value,
+                members = remaining,
+                updatedAtEpochMs = System.currentTimeMillis(),
+                action = "leave",
+                actorName = self?.fullName ?: "A member",
+                targetPeerHexes = remaining.map { it.peerHexId }
+            )
+        }
+        dao.deleteMessagesForConversation(conversationId)
+        dao.deleteConversation(conversationId)
+        recordActivity("Left group", "Left \"${conv.title}\"")
+        return ActionResult.Success("Left \"${conv.title}\"")
     }
 
     suspend fun retryMessage(messageId: Long): ActionResult {
@@ -277,6 +511,11 @@ class BitChatRepository @Inject constructor(
             0
         }
 
+        val clientMsgId = if (isCustomPrivateGroup(conv)) {
+            msg.packetId ?: "gmsg-${UUID.randomUUID().toString().take(12)}"
+        } else {
+            null
+        }
         val payload = MeshAppPayload.Chat(
             conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
             isGroup = conv.isGroup,
@@ -291,8 +530,28 @@ class BitChatRepository @Inject constructor(
             sentAtEpochMs = msg.createdAt,
             attachmentTransferId = attachmentTransferId,
             attachmentMimeType = attachmentFile?.let { inferMimeType(it.name, null) },
-            attachmentTotalChunks = attachmentTotalChunks
+            attachmentTotalChunks = attachmentTotalChunks,
+            clientMessageId = clientMsgId
         )
+
+        if (isCustomPrivateGroup(conv)) {
+            val result = sendE2eeGroupChatPayload(
+                conv = conv,
+                payload = payload,
+                attachmentTransferId = attachmentTransferId,
+                attachmentBytes = attachmentBytes,
+                existingMessageId = msg.id
+            )
+            if (result.sentKeys.isEmpty()) {
+                return ActionResult.Error(result.errorMessage ?: "Could not reach any group members yet")
+            }
+            val anyAcked = result.sentKeys.any { earlyAcks.remove(it) }
+            val status = if (anyAcked) "delivered" else "relayed"
+            dao.updateMessagePacketAndStatus(msg.id, clientMsgId ?: result.sentKeys.first(), status)
+            return ActionResult.Success(
+                "Resent E2E encrypted to ${result.sentKeys.size} group member${if (result.sentKeys.size == 1) "" else "s"}"
+            )
+        }
 
         val directTarget: PeerId?
         val msgKey = if (conv.isGroup) {
@@ -428,6 +687,8 @@ class BitChatRepository @Inject constructor(
             0
         }
 
+        val isPrivateGroup = isCustomPrivateGroup(conv)
+        val clientMsgId = if (isPrivateGroup) "gmsg-${UUID.randomUUID().toString().take(12)}" else null
         val payload = MeshAppPayload.Chat(
             conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
             isGroup = conv.isGroup,
@@ -442,7 +703,8 @@ class BitChatRepository @Inject constructor(
             sentAtEpochMs = now,
             attachmentTransferId = attachmentTransferId,
             attachmentMimeType = attachment?.mimeType,
-            attachmentTotalChunks = attachmentTotalChunks
+            attachmentTotalChunks = attachmentTotalChunks,
+            clientMessageId = clientMsgId
         )
 
         val encoded = try {
@@ -450,13 +712,44 @@ class BitChatRepository @Inject constructor(
         } catch (e: IllegalArgumentException) {
             return ActionResult.Error("Message is too long for a single BLE packet")
         }
-        var packetIdHex: String? = null
+        var packetIdHex: String? = clientMsgId
+        var groupSentKeys: List<String> = emptyList()
         var deliveryStatus = "queued"
         var feedback = "Queued offline — will send when BLE peers connect"
 
         if (session.isRunning()) {
             val connectedCount = session.readyPeers().size
-            if (conv.isGroup) {
+            if (isPrivateGroup) {
+                if (connectedCount > 0) {
+                    val groupResult = sendE2eeGroupChatPayload(
+                        conv = conv,
+                        payload = payload,
+                        attachmentTransferId = attachmentTransferId,
+                        attachmentBytes = attachmentBytes
+                    )
+                    groupSentKeys = groupResult.sentKeys
+                    if (groupResult.sentKeys.isNotEmpty()) {
+                        deliveryStatus = if (groupResult.sentKeys.any { earlyAcks.remove(it) }) {
+                            "delivered"
+                        } else {
+                            "relayed"
+                        }
+                        val n = groupResult.sentKeys.size
+                        feedback = if (attachmentBytes != null) {
+                            "Sent E2E encrypted message + file to $n group member${if (n == 1) "" else "s"}"
+                        } else {
+                            "Sent E2E encrypted to $n group member${if (n == 1) "" else "s"}"
+                        }
+                        recordActivity("E2EE group chat", "Sent to ${conv.title} ($n member(s))")
+                    } else if (groupResult.missingKeys > 0) {
+                        deliveryStatus = "queued"
+                        feedback = "Syncing group members' encryption keys — queued & will send E2E encrypted"
+                    } else if (groupResult.totalOtherMembers == 0) {
+                        deliveryStatus = "delivered"
+                        feedback = "Saved in group — add members from group info to share over BLE"
+                    }
+                }
+            } else if (conv.isGroup) {
                 if (connectedCount > 0) {
                     packetIdHex = session.sendBroadcast(encoded)?.toString()
                     deliveryStatus = "relayed"
@@ -523,13 +816,13 @@ class BitChatRepository @Inject constructor(
             }
         }
 
-        val resolvedDeliveryStatus = if (packetIdHex != null && earlyAcks.remove(packetIdHex)) {
+        val resolvedDeliveryStatus = if (!isPrivateGroup && packetIdHex != null && earlyAcks.remove(packetIdHex)) {
             "delivered"
         } else {
             deliveryStatus
         }
 
-        dao.insertMessage(
+        val insertedMsgId = dao.insertMessage(
             MessageEntity(
                 packetId = packetIdHex ?: UUID.randomUUID().toString(),
                 conversationId = conversationId,
@@ -547,6 +840,15 @@ class BitChatRepository @Inject constructor(
                 createdAt = now
             )
         )
+        if (isPrivateGroup && groupSentKeys.isNotEmpty()) {
+            for (k in groupSentKeys) {
+                if (earlyAcks.remove(k)) {
+                    dao.updateMessageDeliveryStatusById(insertedMsgId, "delivered")
+                } else {
+                    groupPacketToMessageId[k] = insertedMsgId
+                }
+            }
+        }
 
         val preview = trimmed.ifEmpty { "Shared ${attachment?.name ?: "file"}" }
         dao.updateConversationPreview(
@@ -1171,6 +1473,7 @@ class BitChatRepository @Inject constructor(
                             delay(300L)
                             flushQueuedMessages(convId, event.peerId)
                             flushQueuedMessages(BitChatInitialData.CAMPUS_BROADCAST_ID, null)
+                            syncCustomGroupsForPeer(hex)
                             delay(400L)
                             syncRecentBroadcastsForPeer(hex)
                         }
@@ -1222,6 +1525,12 @@ class BitChatRepository @Inject constructor(
                 0
             }
 
+            val isPrivateGroup = isCustomPrivateGroup(conv)
+            val clientMsgId = if (isPrivateGroup) {
+                msg.packetId ?: "gmsg-${UUID.randomUUID().toString().take(12)}"
+            } else {
+                null
+            }
             val payload = MeshAppPayload.Chat(
                 conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
                 isGroup = conv.isGroup,
@@ -1236,8 +1545,24 @@ class BitChatRepository @Inject constructor(
                 sentAtEpochMs = msg.createdAt,
                 attachmentTransferId = attachmentTransferId,
                 attachmentMimeType = attachmentFile?.let { inferMimeType(it.name, null) },
-                attachmentTotalChunks = attachmentTotalChunks
+                attachmentTotalChunks = attachmentTotalChunks,
+                clientMessageId = clientMsgId
             )
+            if (isPrivateGroup) {
+                val res = sendE2eeGroupChatPayload(
+                    conv = conv,
+                    payload = payload,
+                    attachmentTransferId = attachmentTransferId,
+                    attachmentBytes = attachmentBytes,
+                    existingMessageId = msg.id
+                )
+                if (res.sentKeys.isNotEmpty()) {
+                    val status = if (res.sentKeys.any { earlyAcks.remove(it) }) "delivered" else "relayed"
+                    dao.updateMessagePacketAndStatus(msg.id, clientMsgId ?: res.sentKeys.first(), status)
+                    flushedCount++
+                }
+                continue
+            }
             val directTarget: PeerId?
             val msgKey = if (conv.isGroup || targetPeer == null) {
                 directTarget = null
@@ -1284,6 +1609,9 @@ class BitChatRepository @Inject constructor(
                         val ackHex = event.messageId.toString()
                         earlyAcks.add(ackHex)
                         dao.updateMessageDeliveryStatus(ackHex, "delivered")
+                        groupPacketToMessageId.remove(ackHex)?.let { mappedId ->
+                            dao.updateMessageDeliveryStatusById(mappedId, "delivered")
+                        }
                         recordActivity("End-to-end ACK", "Confirmed by ${event.acknowledgedBy.value.take(8)}…")
                     }
 
@@ -1391,6 +1719,7 @@ class BitChatRepository @Inject constructor(
         when (decoded) {
             is MeshAppPayload.Profile -> handleInboundProfile(sourceHex, hopsUsed, decoded)
             is MeshAppPayload.Chat -> handleInboundChat(sourceHex, msgKeyHex, hopsUsed, decoded)
+            is MeshAppPayload.GroupSync -> handleInboundGroupSync(sourceHex, hopsUsed, decoded)
             is MeshAppPayload.Announcement -> handleInboundAnnouncement(decoded)
             is MeshAppPayload.SharedNote -> handleInboundNote(decoded)
             is MeshAppPayload.FileOffer -> handleInboundFileOffer(sourceHex, decoded)
@@ -1486,6 +1815,83 @@ class BitChatRepository @Inject constructor(
                 }
             }
             flushQueuedMessages(convId, targetPeer)
+            syncCustomGroupsForPeer(sourceHex)
+        }
+    }
+
+    private suspend fun handleInboundGroupSync(
+        sourceHex: String,
+        hopsUsed: Int,
+        sync: MeshAppPayload.GroupSync
+    ) {
+        val localPeer = session.getOrCreateLocalPeerId()
+        val incomingMembers = sync.members.map {
+            GroupMemberItem(
+                peerHexId = it.peerHexId.lowercase(Locale.ROOT),
+                fullName = it.fullName,
+                initials = it.initials,
+                avatarColor = it.avatarColor
+            )
+        }
+        // Only accept private groups that include us
+        if (incomingMembers.none { it.peerHexId == localPeer.value }) return
+
+        val existing = dao.getConversationById(sync.groupId)
+        val encodedMembers = encodeGroupMembers(incomingMembers)
+        val roleText = formatGroupMemberNames(incomingMembers)
+        val actor = sync.actorName.ifBlank {
+            dao.getPeerByHexId(sourceHex)?.fullName ?: "A classmate"
+        }
+
+        val defaultPreview = when (sync.action) {
+            "rename" -> "$actor renamed the group to \"${sync.title}\""
+            "leave" -> "$actor left the group"
+            "update" -> "$actor updated group members"
+            else -> "$actor created this group"
+        }
+
+        dao.upsertConversation(
+            ConversationEntity(
+                id = sync.groupId,
+                peerHexId = null,
+                title = sync.title,
+                initials = computeInitials(sync.title),
+                avatarColor = sync.avatarColor.ifBlank { existing?.avatarColor ?: avatarColorForPeer(sync.groupId) },
+                roleLabel = roleText,
+                statusLabel = groupStatusLabel(incomingMembers.size),
+                isGroup = true,
+                memberCount = incomingMembers.size,
+                unread = existing == null || existing.unread,
+                lastMessagePreview = existing?.lastMessagePreview?.takeIf { it.isNotBlank() } ?: defaultPreview,
+                displayTime = existing?.displayTime?.takeIf { it.isNotBlank() } ?: formatShortTime(sync.updatedAtEpochMs),
+                relaySummary = groupRelaySummary(incomingMembers.size),
+                relayHopsJson = json.encodeToString(
+                    incomingMembers.map { RelayHopItem(it.fullName, it.initials, isRelay = false) }
+                ),
+                memberListJson = encodedMembers,
+                lastActivityAt = max(existing?.lastActivityAt ?: 0L, sync.updatedAtEpochMs)
+            )
+        )
+
+        val noticeLabel = when {
+            existing == null -> "$actor added you to \"${sync.title}\" (${incomingMembers.size} members · E2EE)"
+            sync.action == "rename" && existing.title != sync.title -> "$actor renamed the group to \"${sync.title}\""
+            sync.action == "leave" && existing.memberListJson != encodedMembers -> "$actor left the group"
+            sync.action == "update" && existing.memberListJson != encodedMembers ->
+                "$actor updated group members (${incomingMembers.size} members)"
+            else -> null
+        }
+
+        if (noticeLabel != null) {
+            dao.insertMessage(
+                MessageEntity(
+                    conversationId = sync.groupId,
+                    entryType = "relay_notice",
+                    relayLabel = noticeLabel,
+                    createdAt = sync.updatedAtEpochMs
+                )
+            )
+            recordActivity("Group synced", "\"${sync.title}\" ($hopsUsed hop(s))")
         }
     }
 
@@ -1495,25 +1901,27 @@ class BitChatRepository @Inject constructor(
         hopsUsed: Int,
         chat: MeshAppPayload.Chat
     ) {
-        if (dao.getMessageByPacketId(msgKeyHex) != null) return
+        val dedupeKey = chat.clientMessageId ?: msgKeyHex
+        if (dao.getMessageByPacketId(dedupeKey) != null) return
 
         val convId = if (chat.isGroup) {
             val existingGroup = dao.getConversationById(chat.conversationId)
             if (existingGroup == null) {
+                val isPrivate = chat.conversationId != BitChatInitialData.CAMPUS_BROADCAST_ID
                 dao.upsertConversation(
                     ConversationEntity(
                         id = chat.conversationId,
-                        title = chat.groupTitle ?: "Campus Broadcast",
-                        initials = computeInitials(chat.groupTitle ?: "CB"),
-                        avatarColor = "avatar-study",
-                        roleLabel = "Group · BLE Mesh Broadcast",
-                        statusLabel = "Multi-hop broadcast channel",
+                        title = chat.groupTitle ?: if (isPrivate) "Private Group" else "Campus Broadcast",
+                        initials = computeInitials(chat.groupTitle ?: "GP"),
+                        avatarColor = if (isPrivate) avatarColorForPeer(chat.conversationId) else "avatar-study",
+                        roleLabel = if (isPrivate) "Private E2EE group" else "Group · BLE Mesh Broadcast",
+                        statusLabel = if (isPrivate) "E2EE BLE group" else "Multi-hop broadcast channel",
                         isGroup = true,
                         memberCount = 2,
                         unread = true,
                         lastMessagePreview = chat.text,
                         displayTime = formatShortTime(chat.sentAtEpochMs),
-                        relaySummary = "Group mesh broadcast · $hopsUsed relay hop(s)",
+                        relaySummary = if (isPrivate) "Private E2EE group · $hopsUsed relay hop(s)" else "Group mesh broadcast · $hopsUsed relay hop(s)",
                         lastActivityAt = chat.sentAtEpochMs
                     )
                 )
@@ -1555,7 +1963,7 @@ class BitChatRepository @Inject constructor(
 
         val insertedMsgId = dao.insertMessage(
             MessageEntity(
-                packetId = msgKeyHex,
+                packetId = dedupeKey,
                 conversationId = convId,
                 senderId = sourceHex,
                 senderName = chat.senderName,
@@ -2095,6 +2503,179 @@ class BitChatRepository @Inject constructor(
 
         if (syncedCount > 0) {
             recordActivity("Offline sync complete", "Shared $syncedCount announcement/note item(s) across mesh")
+        }
+    }
+
+    private data class GroupSendResult(
+        val sentKeys: List<String>,
+        val missingKeys: Int,
+        val totalOtherMembers: Int,
+        val errorMessage: String? = null
+    )
+
+    private fun isCustomPrivateGroup(conv: ConversationEntity): Boolean =
+        conv.isGroup && conv.id != BitChatInitialData.CAMPUS_BROADCAST_ID
+
+    private fun parseGroupMembers(jsonStr: String): List<GroupMemberItem> {
+        if (jsonStr.isBlank()) return emptyList()
+        return runCatching { json.decodeFromString<List<GroupMemberItem>>(jsonStr) }
+            .getOrDefault(emptyList())
+    }
+
+    private fun encodeGroupMembers(members: List<GroupMemberItem>): String =
+        json.encodeToString(members)
+
+    private fun groupRelaySummary(memberCount: Int): String =
+        "Private E2EE group · $memberCount member${if (memberCount == 1) "" else "s"}"
+
+    private fun groupStatusLabel(memberCount: Int): String =
+        "$memberCount member${if (memberCount == 1) "" else "s"} · E2EE BLE group"
+
+    private fun formatGroupMemberNames(members: List<GroupMemberItem>): String {
+        val names = members.map { it.fullName }
+        return when {
+            names.isEmpty() -> "Private BLE group"
+            names.size <= 3 -> names.joinToString(", ")
+            else -> "${names.take(3).joinToString(", ")} +${names.size - 3}"
+        }
+    }
+
+    private suspend fun sendGroupSyncToMembers(
+        groupId: String,
+        title: String,
+        avatarColor: String,
+        creatorPeerHexId: String,
+        members: List<GroupMemberItem>,
+        updatedAtEpochMs: Long,
+        action: String,
+        actorName: String,
+        targetPeerHexes: List<String>
+    ): Int {
+        if (!session.isRunning() || session.readyPeers().isEmpty()) return 0
+        val payload = MeshAppPayload.GroupSync(
+            groupId = groupId,
+            title = title,
+            avatarColor = avatarColor,
+            creatorPeerHexId = creatorPeerHexId,
+            members = members.map {
+                MeshAppPayload.GroupMemberPayload(
+                    peerHexId = it.peerHexId,
+                    fullName = it.fullName,
+                    initials = it.initials,
+                    avatarColor = it.avatarColor
+                )
+            },
+            updatedAtEpochMs = updatedAtEpochMs,
+            action = action,
+            actorName = actorName
+        )
+        var sent = 0
+        for (hex in targetPeerHexes) {
+            val targetPeer = runCatching { PeerId(hex) }.getOrNull() ?: continue
+            when (val wrapped = wrapForDirectPeer(targetPeer, payload)) {
+                is E2eeWrapResult.Encrypted -> {
+                    if (session.sendMessage(targetPeer, wrapped.wireBytes) != null) {
+                        sent++
+                    }
+                }
+                E2eeWrapResult.MissingRecipientKey -> sendOwnProfileTo(targetPeer)
+                is E2eeWrapResult.Failed -> Unit
+            }
+        }
+        return sent
+    }
+
+    private suspend fun sendE2eeGroupChatPayload(
+        conv: ConversationEntity,
+        payload: MeshAppPayload.Chat,
+        attachmentTransferId: String?,
+        attachmentBytes: ByteArray?,
+        existingMessageId: Long? = null
+    ): GroupSendResult {
+        val localPeer = session.getOrCreateLocalPeerId()
+        val otherHexes = parseGroupMembers(conv.memberListJson)
+            .map { it.peerHexId }
+            .filter { it != localPeer.value }
+            .distinct()
+        if (otherHexes.isEmpty()) {
+            return GroupSendResult(emptyList(), 0, 0, "Add members to this group to send messages")
+        }
+
+        val sentKeys = mutableListOf<String>()
+        val attachmentRecipients = mutableListOf<PeerId>()
+        var missingKeys = 0
+
+        for (hex in otherHexes) {
+            val targetPeer = runCatching { PeerId(hex) }.getOrNull() ?: continue
+            when (val wrapped = wrapForDirectPeer(targetPeer, payload)) {
+                is E2eeWrapResult.Encrypted -> {
+                    val key = session.sendMessage(targetPeer, wrapped.wireBytes)?.toString()
+                    if (key != null) {
+                        sentKeys.add(key)
+                        attachmentRecipients.add(targetPeer)
+                        if (existingMessageId != null) {
+                            groupPacketToMessageId[key] = existingMessageId
+                        }
+                    }
+                }
+                E2eeWrapResult.MissingRecipientKey -> {
+                    missingKeys++
+                    sendOwnProfileTo(targetPeer)
+                }
+                is E2eeWrapResult.Failed -> Unit
+            }
+        }
+
+        if (attachmentTransferId != null && attachmentBytes != null && attachmentRecipients.isNotEmpty()) {
+            scope.launch {
+                for (recipient in attachmentRecipients) {
+                    streamFileChunks(
+                        transferId = attachmentTransferId,
+                        bytes = attachmentBytes,
+                        destination = recipient
+                    )
+                }
+            }
+        }
+
+        val errorMsg = when {
+            sentKeys.isNotEmpty() -> null
+            missingKeys > 0 -> "Syncing group members' encryption keys — try again in a moment"
+            else -> "No group members reachable over BLE mesh yet"
+        }
+        return GroupSendResult(sentKeys, missingKeys, otherHexes.size, errorMsg)
+    }
+
+    private suspend fun syncCustomGroupsForPeer(peerHex: String) {
+        if (!session.isRunning() || session.readyPeers().isEmpty()) return
+        val normalized = peerHex.lowercase(Locale.ROOT)
+        val targetPeer = runCatching { PeerId(normalized) }.getOrNull() ?: return
+        val self = dao.getSelfUser() ?: return
+        val localPeer = session.getOrCreateLocalPeerId()
+        val syncedForPeer = syncedRemoteIdsByPeer.computeIfAbsent(normalized) {
+            ConcurrentHashMap.newKeySet()
+        }
+
+        val groups = dao.getCustomGroups()
+        for (group in groups) {
+            val members = parseGroupMembers(group.memberListJson)
+            if (members.none { it.peerHexId == normalized }) continue
+            val syncKey = "grp:${group.id}:${group.title.hashCode()}:${group.memberListJson.hashCode()}"
+            if (syncedForPeer.add(syncKey)) {
+                sendGroupSyncToMembers(
+                    groupId = group.id,
+                    title = group.title,
+                    avatarColor = group.avatarColor,
+                    creatorPeerHexId = localPeer.value,
+                    members = members,
+                    updatedAtEpochMs = group.lastActivityAt,
+                    action = "update",
+                    actorName = self.fullName,
+                    targetPeerHexes = listOf(normalized)
+                )
+                delay(80)
+            }
+            flushQueuedMessages(group.id, targetPeer)
         }
     }
 

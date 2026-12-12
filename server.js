@@ -153,6 +153,31 @@ export function createApp(repo) {
     })
   );
 
+  app.post(
+    "/api/conversations/:id/members",
+    asyncHandler(async (req, res) => {
+      const actorUserId = resolveUserId(req) || req.body?.actorUserId || null;
+      const result = await repo.addGroupMembers(req.params.id, {
+        memberIds: req.body?.memberIds || [],
+        actorUserId,
+      });
+      if (!result) return res.status(404).json({ error: "Group not found" });
+      broadcastEvent("conversation_updated", { conversationId: req.params.id });
+      res.status(200).json(result);
+    })
+  );
+
+  app.delete(
+    "/api/conversations/:id/members/:userId",
+    asyncHandler(async (req, res) => {
+      const actorUserId = resolveUserId(req) || null;
+      const result = await repo.removeGroupMember(req.params.id, req.params.userId, { actorUserId });
+      if (!result) return res.status(404).json({ error: "Group not found" });
+      broadcastEvent("conversation_updated", { conversationId: req.params.id });
+      res.status(200).json(result);
+    })
+  );
+
   app.patch(
     "/api/conversations/:id/read",
     asyncHandler(async (req, res) => {

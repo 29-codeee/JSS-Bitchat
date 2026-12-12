@@ -212,6 +212,33 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun createGroup(title: String, memberPeerHexIds: List<String>) {
+        viewModelScope.launch {
+            val (groupId, result) = repository.createGroup(title, memberPeerHexIds)
+            emitResult(result)
+            if (groupId != null) {
+                _activeConversationId.value = groupId
+                _selectedTab.value = AppTab.MESSAGES
+            }
+        }
+    }
+
+    fun addMembersToGroup(conversationId: String, memberPeerHexIds: List<String>) {
+        viewModelScope.launch {
+            emitResult(repository.addMembersToGroup(conversationId, memberPeerHexIds))
+        }
+    }
+
+    fun leaveGroup(conversationId: String) {
+        viewModelScope.launch {
+            val result = repository.leaveGroup(conversationId)
+            emitResult(result)
+            if (result is ActionResult.Success && _activeConversationId.value == conversationId) {
+                _activeConversationId.value = null
+            }
+        }
+    }
+
     fun sendChatMessage(conversationId: String, text: String, attachmentUri: Uri? = null) {
         viewModelScope.launch {
             val picked = attachmentUri?.let { repository.inspectUri(it) }

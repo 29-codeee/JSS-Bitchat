@@ -79,6 +79,15 @@ interface BitChatDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertConversations(conversations: List<ConversationEntity>)
 
+    @Query("SELECT * FROM conversations WHERE isGroup = 1 AND id != 'campus-broadcast' ORDER BY lastActivityAt DESC")
+    suspend fun getCustomGroups(): List<ConversationEntity>
+
+    @Query("DELETE FROM conversations WHERE id = :conversationId")
+    suspend fun deleteConversation(conversationId: String)
+
+    @Query("DELETE FROM messages WHERE conversationId = :conversationId")
+    suspend fun deleteMessagesForConversation(conversationId: String)
+
     @Query("UPDATE conversations SET unread = 0 WHERE id = :conversationId")
     suspend fun markConversationRead(conversationId: String)
 
@@ -121,6 +130,9 @@ interface BitChatDao {
 
     @Query("UPDATE messages SET deliveryStatus = :status WHERE packetId = :packetId")
     suspend fun updateMessageDeliveryStatus(packetId: String, status: String)
+
+    @Query("UPDATE messages SET deliveryStatus = :status WHERE id = :id")
+    suspend fun updateMessageDeliveryStatusById(id: Long, status: String)
 
     @Query("UPDATE messages SET packetId = :newPacketId, deliveryStatus = :status WHERE id = :id")
     suspend fun updateMessagePacketAndStatus(id: Long, newPacketId: String, status: String)

@@ -157,4 +157,76 @@ describe("JSS BitChat Real PostgreSQL Database & REST API", () => {
       .expect(201);
     assert.equal(synced.body.peer.peerHexId, "abcdef0123456789abcdef0123456789");
   });
+
+  it("creates private groups with selected people, restricts visibility to members, and supports adding/leaving members", async () => {
+    const r3 = await request(app)
+      .post("/api/users/register")
+      .send({ fullName: "Ananya M", roleLabel: "CSE · Year 3", campus: "JSSATE Bengaluru" })
+      .expect(201);
+    const userAnanya = r3.body.user;
+
+    // Shreya creates a group with ONLY Sanjay (not Ananya)
+    const grpRes = await request(app)
+      .post("/api/conversations")
+      .set("x-user-id", userShreya.id)
+      .send({ isGroup: true, title: "CSE Mini Project", memberIds: [userSanjay.id] })
+      .expect(201);
+    const groupId = grpRes.body.id;
+    assert.equal(grpRes.body.memberCount, 2);
+
+    // Send a message in the private group
+    await request(app)
+      .post(`/api/conversations/${groupId}/messages`)
+      .set("x-user-id", userShreya.id)
+      .send({ text: "Demo slides ready!" })
+      .expect(201);
+
+    // Sanjay sees the group with both members
+    const sanjayConvs = await request(app)
+      .get("/api/conversations")
+      .set("x-user-id", userSanjay.id)
+      .expect(200);
+    const sanjayGrp = sanjayConvs.body.conversations.find((c) => c.id === groupId);
+    assert.ok(sanjayGrp);
+    assert.equal(sanjayGrp.memberCount, 2);
+    assert.equal(sanjayGrp.members.length, 2);
+
+    // Ananya is NOT a member, so she does NOT see the private group or its messages
+    const ananyaBoot = await request(app)
+      .get("/api/bootstrap")
+      .set("x-user-id", userAnanya.id)
+      .expect(200);
+    assert.equal(ananyaBoot.body.people.some((c) => c.id === groupId), false);
+    assert.equal(ananyaBoot.body.messagesByPerson[groupId], undefined);
+
+    // Shreya adds Ananya to the group
+    const addRes = await request(app)
+      .post(`/api/conversations/${groupId}/members`)
+      .set("x-user-id", userShreya.id)
+      .send({ memberIds: [userAnanya.id] })
+      .expect(200);
+    assert.equal(addRes.body.addedCount, 1);
+    assert.equal(addRes.body.memberCount, 3);
+
+    // Now Ananya sees the group and its messages
+    const ananyaAfterAdd = await request(app)
+      .get("/api/conversations")
+      .set("x-user-id", userAnanya.id)
+      .expect(200);
+    assert.equal(ananyaAfterAdd.body.conversations.some((c) => c.id === groupId), true);
+
+    // Ananya leaves the group
+    const leaveRes = await request(app)
+      .delete(`/api/conversations/${groupId}/members/${userAnanya.id}`)
+      .set("x-user-id", userAnanya.id)
+      .expect(200);
+    assert.equal(leaveRes.body.removed, true);
+    assert.equal(leaveRes.body.memberCount, 2);
+
+    const ananyaAfterLeave = await request(app)
+      .get("/api/conversations")
+      .set("x-user-id", userAnanya.id)
+      .expect(200);
+    assert.equal(ananyaAfterLeave.body.conversations.some((c) => c.id === groupId), false);
+  });
 });

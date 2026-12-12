@@ -36,7 +36,31 @@ class MeshAppPayloadTest {
                 sentAtEpochMs = 1_700_000_000_000L,
                 attachmentTransferId = "att-12345678",
                 attachmentMimeType = "application/pdf",
-                attachmentTotalChunks = 8
+                attachmentTotalChunks = 8,
+                clientMessageId = "gmsg-1234567890ab"
+            ),
+            MeshAppPayload.GroupSync(
+                groupId = "grp-abcd1234",
+                title = "CSE Mini Project",
+                avatarColor = "avatar-study",
+                creatorPeerHexId = "a1b2c3d4e5f60001a1b2c3d4e5f60001",
+                members = listOf(
+                    MeshAppPayload.GroupMemberPayload(
+                        peerHexId = "a1b2c3d4e5f60001a1b2c3d4e5f60001",
+                        fullName = "Shreya R",
+                        initials = "SR",
+                        avatarColor = "avatar-me"
+                    ),
+                    MeshAppPayload.GroupMemberPayload(
+                        peerHexId = "b2c3d4e5f60001a1b2c3d4e5f60001a1",
+                        fullName = "Sanjay K",
+                        initials = "SK",
+                        avatarColor = "avatar-rohan"
+                    )
+                ),
+                updatedAtEpochMs = 1_700_000_000_000L,
+                action = "create",
+                actorName = "Shreya R"
             ),
             MeshAppPayload.Announcement(
                 remoteId = "ann-42",

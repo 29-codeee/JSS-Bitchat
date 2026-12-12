@@ -13,6 +13,7 @@ let meshState = { nearbyCount: 0, signalBars: 0, peers: [] };
 
 let activePerson = null;
 let activeView = "messages";
+let activeConvFilter = "all";
 let activeNoteCategory = "All notes";
 let shareMode = "send";
 let selectedPeer = null;
@@ -192,6 +193,7 @@ function connectLiveEvents() {
       "user_updated",
       "peer_synced",
       "conversation_created",
+      "conversation_updated",
       "message_created",
       "announcement_created",
       "note_created",
@@ -244,26 +246,76 @@ function renderSharedFiles(person) {
     .join("");
 }
 
+function renderGroupMembersSection(person) {
+  if (!person.group) return "";
+  const isCustomGroup = person.id !== "campus-broadcast";
+  const members = Array.isArray(person.members) ? person.members : [];
+  const memberRows = members.length
+    ? members
+        .map((m) => {
+          const isMe = currentUser && m.id === currentUser.id;
+          return `<div class="group-member-row">${avatar(m)}<span class="group-member-copy"><strong>${escapeHtml(m.name)}${isMe ? " (You)" : ""}</strong><small>${escapeHtml(m.role)}</small></span>${m.memberRole === "admin" ? '<span class="member-badge">Admin</span>' : ""}</div>`;
+        })
+        .join("")
+    : `<div class="empty-state" style="padding:8px 0">No members listed yet.</div>`;
+
+  return `<div class="info-section">
+    <div class="info-section-head">
+      <h3>Members (${members.length || person.memberCount || 1})</h3>
+      ${isCustomGroup ? `<button class="text-button" data-action="add-group-members">+ Add people</button>` : ""}
+    </div>
+    <div class="group-members-list">${memberRows}</div>
+    ${isCustomGroup ? `<button class="secondary-button leave-group-btn" data-action="leave-group">Leave group</button>` : ""}
+  </div>`;
+}
+
+function renderContactRow(p) {
+  const badge = p.group
+    ? `<span class="group-pill">${p.id === "campus-broadcast" ? "Campus" : `Group · ${p.memberCount || 1}`}</span>`
+    : "";
+  return `<div class="contact-row ${p.id === activePerson ? "selected" : ""}" data-person="${escapeHtml(p.id)}" tabindex="0" role="button">${avatar(p)}<div class="contact-copy"><div class="contact-title"><strong>${escapeHtml(p.name)}</strong>${badge}<time>${escapeHtml(p.time)}</time></div><span class="contact-preview">${escapeHtml(p.preview)}</span></div>${p.unread ? '<span class="unread-dot"></span>' : ""}</div>`;
+}
+
 function renderMessages() {
   const person = people.find((item) => item.id === activePerson) || people[0];
   const msgs = person ? messagesByPerson[person.id] || [] : [];
+  const visibleContacts =
+    activeConvFilter === "groups"
+      ? people.filter((p) => p.group)
+      : activeConvFilter === "unread"
+        ? people.filter((p) => p.unread)
+        : people;
+  const isCustomGroup = person && person.group && person.id !== "campus-broadcast";
 
   return `<div class="messages-layout">
     <section class="conversation-list" aria-label="Conversations">
-      <div class="list-heading"><h1>Messages</h1><button class="new-message" aria-label="New message" data-action="new-message" title="Start chat or group">+</button></div>
+      <div class="list-heading">
+        <h1>Messages</h1>
+        <div class="list-heading-actions">
+          <button class="new-group-btn" aria-label="Create group" data-action="new-group" title="Create a group with people">New group</button>
+          <button class="new-message" aria-label="New chat" data-action="new-message" title="Start direct chat or group">+</button>
+        </div>
+      </div>
       <label class="list-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4 4"/></svg><input id="contact-search" placeholder="Search conversations..." aria-label="Search conversations" /></label>
-      <div class="list-filter"><button class="filter-tab active" data-filter="all">All</button><button class="filter-tab" data-filter="unread">Unread</button></div>
-      <div id="contacts">${people.map((p) => `<div class="contact-row ${p.id === activePerson ? "selected" : ""}" data-person="${escapeHtml(p.id)}" tabindex="0" role="button">${avatar(p)}<div class="contact-copy"><div class="contact-title"><strong>${escapeHtml(p.name)}</strong><time>${escapeHtml(p.time)}</time></div><span class="contact-preview">${escapeHtml(p.preview)}</span></div>${p.unread ? '<span class="unread-dot"></span>' : ""}</div>`).join("") || '<div class="empty-state">Click + to start a conversation.</div>'}</div>
+      <div class="list-filter">
+        <button class="filter-tab ${activeConvFilter === "all" ? "active" : ""}" data-filter="all">All</button>
+        <button class="filter-tab ${activeConvFilter === "groups" ? "active" : ""}" data-filter="groups">Groups</button>
+        <button class="filter-tab ${activeConvFilter === "unread" ? "active" : ""}" data-filter="unread">Unread</button>
+      </div>
+      <div id="contacts">${visibleContacts.map(renderContactRow).join("") || `<div class="empty-state">${activeConvFilter === "groups" ? 'No groups yet. Click "New group" to create one.' : activeConvFilter === "unread" ? "All caught up." : "Click + to start a conversation."}</div>`}</div>
     </section>
     ${person ? `<section class="chat-panel" aria-label="Chat with ${escapeHtml(person.name)}">
       <div class="chat-heading">${avatar(person)}<div class="chat-person"><strong>${escapeHtml(person.name)}</strong><small><span class="online-dot"></span>${escapeHtml(person.status)}</small></div>
-        <div class="chat-actions"><button class="icon-button" aria-label="Search conversation" data-action="search-chat"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4 4"/></svg></button></div>
+        <div class="chat-actions">
+          ${isCustomGroup ? `<button class="secondary-button chat-add-btn" data-action="add-group-members" title="Add people to group">+ Add people</button>` : ""}
+          <button class="icon-button" aria-label="Search conversation" data-action="search-chat"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4 4"/></svg></button>
+        </div>
       </div>
       <div class="relay-banner"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="m8 11 8-4M8 13l8 4"/></svg><span>${escapeHtml(person.relaySummary || "Campus mesh channel")}</span></div>
       <div class="message-stream" id="message-stream">${msgs.length ? msgs.map((m) => renderMessage(m)).join("") : '<div class="empty-state">No messages yet. Write the first message below!</div>'}</div>
       <div class="composer-wrap"><form class="composer" id="message-form"><input id="chat-attach-input" type="file" hidden /><textarea id="message-input" rows="1" placeholder="Write a message..." aria-label="Write a message"></textarea><div class="composer-bottom"><div class="composer-tools"><button type="button" class="tool-button" aria-label="Attach a file" data-action="attach" title="Attach file">＋</button><button type="button" class="tool-button" aria-label="Add emoji" data-action="emoji" title="Emoji">☺</button></div><button type="submit" class="send-button">Send <svg viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button></div></form><div class="composer-hint">Persisted in PostgreSQL · Syncs live across connected devices</div></div>
     </section>
-    <aside class="info-panel"><div class="info-title">Conversation details</div><div class="info-person">${avatar(person)}<strong>${escapeHtml(person.name)}</strong><small>${escapeHtml(person.role)}</small></div><div class="info-section"><h3>Shared files</h3>${renderSharedFiles(person)}</div></aside>` : `<section class="chat-panel"><div class="empty-state">Select or create a conversation to start messaging.</div></section>`}
+    <aside class="info-panel"><div class="info-title">${person.group ? "Group details" : "Conversation details"}</div><div class="info-person">${avatar(person)}<strong>${escapeHtml(person.name)}</strong><small>${escapeHtml(person.role)}</small></div>${renderGroupMembersSection(person)}<div class="info-section"><h3>Shared files</h3>${renderSharedFiles(person)}</div></aside>` : `<section class="chat-panel"><div class="empty-state">Select or create a conversation to start messaging.</div></section>`}
   </div>`;
 }
 
@@ -418,40 +470,86 @@ function openProfileModal(required = false) {
   );
 }
 
-function openNewConversationModal() {
+function openNewConversationModal(initialMode = "dm") {
   if (!currentUser) {
     openProfileModal(true);
     return;
   }
+  let mode = initialMode === "group" ? "group" : "dm";
   const otherUsers = allUsers.filter((u) => u.id !== currentUser.id);
   const userOptions = otherUsers.length
     ? otherUsers.map((u) => `<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)} (${escapeHtml(u.role)})</option>`).join("")
     : "";
 
+  const memberChecklist = otherUsers.length
+    ? `<div class="member-picker-head">
+         <label for="group-member-search" style="margin:0">Add people to group</label>
+         <span id="group-selected-count" class="member-selected-count">0 selected</span>
+       </div>
+       ${otherUsers.length > 3 ? `<input id="group-member-search" placeholder="Search people by name..." style="margin-bottom:8px" />` : ""}
+       <div class="member-picker-list" id="group-member-list">
+         ${otherUsers
+           .map(
+             (u) => `<label class="member-pick-row" data-member-name="${escapeHtml(`${u.name} ${u.role}`.toLowerCase())}">
+               <input type="checkbox" class="group-member-checkbox" value="${escapeHtml(u.id)}" />
+               ${avatar(u)}
+               <span class="member-pick-copy"><strong>${escapeHtml(u.name)}</strong><small>${escapeHtml(u.role)}</small></span>
+             </label>`
+           )
+           .join("")}
+       </div>`
+    : `<p class="modal-helper">No other campus members registered yet. You can still create the group now and add people once they sign in.</p>`;
+
   showModal(
-    "Start a conversation",
-    `${otherUsers.length ? `<label for="dm-target">Direct chat with a campus member</label><select id="dm-target"><option value="">— Or create a group below —</option>${userOptions}</select>` : '<p style="color:#9aa79e;font-size:11px;margin:10px 0">No other members registered yet. Create a group channel below, or open this app on another device to join.</p>'}
-     <label for="group-name">Or create a new group channel</label>
-     <input id="group-name" maxlength="60" placeholder="e.g. CSE 6th Sem Lab Group" />`,
-    "Start",
+    mode === "group" ? "Create a group" : "Start a conversation",
+    `<div class="modal-tabs" role="tablist">
+       <button type="button" class="modal-tab ${mode === "dm" ? "active" : ""}" data-modal-tab="dm">Direct chat</button>
+       <button type="button" class="modal-tab ${mode === "group" ? "active" : ""}" data-modal-tab="group">Create group</button>
+     </div>
+     <div id="tab-panel-dm" style="display:${mode === "dm" ? "block" : "none"}">
+       ${otherUsers.length ? `<label for="dm-target">Choose a campus member</label><select id="dm-target">${userOptions}</select>` : '<p class="modal-helper">No other members registered yet. Open this app in another tab/device and sign in, or switch to Create group.</p>'}
+     </div>
+     <div id="tab-panel-group" style="display:${mode === "group" ? "block" : "none"}">
+       <label for="group-name">Group name</label>
+       <input id="group-name" maxlength="60" placeholder="e.g. CSE 6th Sem Lab Group" />
+       <div style="margin-top:14px">${memberChecklist}</div>
+     </div>`,
+    mode === "group" ? "Create group" : "Start chat",
     async (modal) => {
-      const targetUserId = modal.querySelector("#dm-target")?.value || "";
-      const groupTitle = modal.querySelector("#group-name").value.trim();
-      if (!targetUserId && !groupTitle) {
-        showToast("Pick a classmate or enter a group name");
+      if (mode === "dm") {
+        const targetUserId = modal.querySelector("#dm-target")?.value || "";
+        if (!targetUserId) {
+          showToast("Pick a campus member or switch to Create group");
+          return false;
+        }
+        try {
+          const res = await apiRequest("/api/conversations", {
+            method: "POST",
+            body: JSON.stringify({ isGroup: false, targetUserId }),
+          });
+          activePerson = res.id;
+          await refreshFromServer(true);
+          return true;
+        } catch (err) {
+          showToast(err.message);
+          return false;
+        }
+      }
+
+      const groupTitle = modal.querySelector("#group-name")?.value.trim() || "";
+      if (!groupTitle) {
+        showToast("Enter a group name");
         return false;
       }
+      const selectedMemberIds = Array.from(modal.querySelectorAll(".group-member-checkbox:checked")).map((cb) => cb.value);
       try {
         const res = await apiRequest("/api/conversations", {
           method: "POST",
-          body: JSON.stringify(
-            targetUserId
-              ? { isGroup: false, targetUserId }
-              : { isGroup: true, title: groupTitle, memberIds: otherUsers.map((u) => u.id) }
-          ),
+          body: JSON.stringify({ isGroup: true, title: groupTitle, memberIds: selectedMemberIds }),
         });
         activePerson = res.id;
         await refreshFromServer(true);
+        showToast(`Created group "${groupTitle}" (${res.memberCount || selectedMemberIds.length + 1} members)`);
         return true;
       } catch (err) {
         showToast(err.message);
@@ -459,6 +557,96 @@ function openNewConversationModal() {
       }
     }
   );
+
+  const backdrop = document.querySelector(".modal-backdrop");
+  if (!backdrop) return;
+  const submitBtn = backdrop.querySelector('button[type="submit"]');
+  const titleEl = backdrop.querySelector(".modal-head h2");
+
+  backdrop.querySelectorAll("[data-modal-tab]").forEach((tabBtn) => {
+    tabBtn.addEventListener("click", () => {
+      mode = tabBtn.dataset.modalTab;
+      backdrop.querySelectorAll("[data-modal-tab]").forEach((b) => b.classList.toggle("active", b === tabBtn));
+      backdrop.querySelector("#tab-panel-dm").style.display = mode === "dm" ? "block" : "none";
+      backdrop.querySelector("#tab-panel-group").style.display = mode === "group" ? "block" : "none";
+      if (titleEl) titleEl.textContent = mode === "group" ? "Create a group" : "Start a conversation";
+      if (submitBtn) submitBtn.textContent = mode === "group" ? "Create group" : "Start chat";
+      if (mode === "group") backdrop.querySelector("#group-name")?.focus();
+    });
+  });
+
+  const updateCount = () => {
+    const count = backdrop.querySelectorAll(".group-member-checkbox:checked").length;
+    const countEl = backdrop.querySelector("#group-selected-count");
+    if (countEl) countEl.textContent = `${count} selected`;
+  };
+  backdrop.querySelectorAll(".group-member-checkbox").forEach((cb) => cb.addEventListener("change", updateCount));
+
+  backdrop.querySelector("#group-member-search")?.addEventListener("input", (e) => {
+    const q = e.target.value.toLowerCase();
+    backdrop.querySelectorAll(".member-pick-row").forEach((row) => {
+      row.style.display = (row.dataset.memberName || "").includes(q) ? "" : "none";
+    });
+  });
+}
+
+function openAddGroupMembersModal(conversation) {
+  if (!currentUser) return openProfileModal(true);
+  if (!conversation || !conversation.group || conversation.id === "campus-broadcast") return;
+
+  const existingIds = new Set((conversation.members || []).map((m) => m.id));
+  const candidates = allUsers.filter((u) => !existingIds.has(u.id));
+
+  showModal(
+    `Add people to ${conversation.name}`,
+    candidates.length
+      ? `<div class="member-picker-head">
+           <label style="margin:0">Select people to add</label>
+           <span id="add-selected-count" class="member-selected-count">0 selected</span>
+         </div>
+         <div class="member-picker-list">
+           ${candidates
+             .map(
+               (u) => `<label class="member-pick-row">
+                 <input type="checkbox" class="add-member-checkbox" value="${escapeHtml(u.id)}" />
+                 ${avatar(u)}
+                 <span class="member-pick-copy"><strong>${escapeHtml(u.name)}</strong><small>${escapeHtml(u.role)}</small></span>
+               </label>`
+             )
+             .join("")}
+         </div>`
+      : `<p class="modal-helper">Everyone registered on this campus is already in "${escapeHtml(conversation.name)}".</p>`,
+    "Add people",
+    async (modal) => {
+      const selectedIds = Array.from(modal.querySelectorAll(".add-member-checkbox:checked")).map((cb) => cb.value);
+      if (!selectedIds.length) {
+        if (!candidates.length) return true;
+        showToast("Select at least one person to add");
+        return false;
+      }
+      try {
+        const res = await apiRequest(`/api/conversations/${encodeURIComponent(conversation.id)}/members`, {
+          method: "POST",
+          body: JSON.stringify({ memberIds: selectedIds }),
+        });
+        await refreshFromServer(true);
+        showToast(`Added ${res.addedCount} member${res.addedCount === 1 ? "" : "s"} to ${conversation.name}`);
+        return true;
+      } catch (err) {
+        showToast(err.message);
+        return false;
+      }
+    }
+  );
+
+  const backdrop = document.querySelector(".modal-backdrop");
+  backdrop?.querySelectorAll(".add-member-checkbox").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const count = backdrop.querySelectorAll(".add-member-checkbox:checked").length;
+      const el = backdrop.querySelector("#add-selected-count");
+      if (el) el.textContent = `${count} selected`;
+    });
+  });
 }
 
 function openAnnouncementModal() {
@@ -644,14 +832,8 @@ document.addEventListener("click", async (event) => {
   }
   const filterBtn = event.target.closest("[data-filter]");
   if (filterBtn) {
-    document.querySelectorAll(".filter-tab").forEach((t) => t.classList.toggle("active", t === filterBtn));
-    const contacts = filterBtn.dataset.filter === "unread" ? people.filter((p) => p.unread) : people;
-    const list = document.querySelector("#contacts");
-    if (list) {
-      list.innerHTML =
-        contacts.map((p) => `<div class="contact-row ${p.id === activePerson ? "selected" : ""}" data-person="${escapeHtml(p.id)}" tabindex="0" role="button">${avatar(p)}<div class="contact-copy"><div class="contact-title"><strong>${escapeHtml(p.name)}</strong><time>${escapeHtml(p.time)}</time></div><span class="contact-preview">${escapeHtml(p.preview)}</span></div>${p.unread ? '<span class="unread-dot"></span>' : ""}</div>`).join("") ||
-        '<div class="empty-state">All caught up.</div>';
-    }
+    activeConvFilter = filterBtn.dataset.filter || "all";
+    render();
     return;
   }
   const action = event.target.closest("[data-action]")?.dataset.action;
@@ -673,7 +855,27 @@ document.addEventListener("click", async (event) => {
   }
 
   if (action === "edit-profile") openProfileModal(false);
-  else if (action === "new-message") openNewConversationModal();
+  else if (action === "new-message") openNewConversationModal("dm");
+  else if (action === "new-group") openNewConversationModal("group");
+  else if (action === "add-group-members") {
+    const conv = people.find((item) => item.id === activePerson);
+    openAddGroupMembersModal(conv);
+  }
+  else if (action === "leave-group") {
+    const conv = people.find((item) => item.id === activePerson);
+    if (conv && currentUser && conv.group && conv.id !== "campus-broadcast") {
+      try {
+        await apiRequest(`/api/conversations/${encodeURIComponent(conv.id)}/members/${encodeURIComponent(currentUser.id)}`, {
+          method: "DELETE",
+        });
+        activePerson = null;
+        await refreshFromServer(true);
+        showToast(`Left "${conv.name}"`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  }
   else if (action === "new-announcement") openAnnouncementModal();
   else if (action === "upload-note") openNotesModal();
   else if (action === "pick-files") document.querySelector("#share-file-input")?.click();

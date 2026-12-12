@@ -47,6 +47,7 @@ data class ConversationEntity(
     val displayTime: String = "Just now",
     val relaySummary: String = "Direct BLE mesh link",
     val relayHopsJson: String = "[]",
+    val memberListJson: String = "[]",
     val lastActivityAt: Long = System.currentTimeMillis()
 )
 
@@ -150,4 +151,12 @@ data class RelayHopItem(
     val name: String,
     val initials: String,
     val isRelay: Boolean = false
+)
+
+@Serializable
+data class GroupMemberItem(
+    val peerHexId: String,
+    val fullName: String,
+    val initials: String,
+    val avatarColor: String = "avatar-maya"
 )

@@ -192,3 +192,36 @@ body { background: #111713; color: #e4ebe5; }
 .peer-option.selected { background: #203328; border-color: #344b38; }
 .peer-option:hover { background: #202a23; }
 .send-files-button:disabled { background: #34483a; color: #a9b8ac; }
+
+/* Group creation & member management UI */
+.list-heading-actions { display: flex; align-items: center; gap: 6px; }
+.new-group-btn { border: 1px solid #304b37; background: #203328; color: #acd6b4; border-radius: 7px; padding: 6px 9px; font-size: 10px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.new-group-btn:hover { background: #274132; color: #d5eed9; }
+.group-pill { background: #203328; color: #9bd0aa; border-radius: 5px; padding: 2px 5px; font-size: 8px; font-weight: 700; white-space: nowrap; flex: 0 0 auto; }
+.chat-add-btn { padding: 6px 9px; font-size: 9px; margin-right: 4px; }
+.info-section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.info-section-head h3 { margin: 0; }
+.group-members-list { display: grid; gap: 8px; max-height: 220px; overflow-y: auto; }
+.group-member-row { display: flex; align-items: center; gap: 8px; }
+.group-member-row .avatar { width: 26px; height: 26px; font-size: 9px; }
+.group-member-copy { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.group-member-copy strong { font-size: 10px; color: #e4ebe5; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.group-member-copy small { font-size: 8px; color: #9aa79e; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.member-badge { background: #23392a; color: #acd6b4; border-radius: 10px; padding: 2px 6px; font-size: 8px; font-weight: 700; }
+.leave-group-btn { width: 100%; margin-top: 12px; color: #d79c95; border-color: #4a2f2c; background: #251a19; }
+.leave-group-btn:hover { background: #332120; }
+.modal-tabs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-top: 14px; background: #131a15; padding: 4px; border-radius: 8px; border: 1px solid #28332c; }
+.modal-tab { border: 0; background: transparent; color: #9aa79e; padding: 8px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; cursor: pointer; }
+.modal-tab.active { background: #203328; color: #acd6b4; }
+.modal-helper { color: #9aa79e; font-size: 11px; line-height: 1.5; margin: 12px 0 4px; }
+.member-picker-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.member-selected-count { font-size: 10px; font-weight: 700; color: #9bd0aa; }
+.member-picker-list { display: grid; gap: 6px; max-height: 210px; overflow-y: auto; padding-right: 2px; }
+.modal label.member-pick-row { display: flex; align-items: center; gap: 9px; margin: 0; padding: 7px 9px; border-radius: 8px; border: 1px solid #2b362e; background: #1c261f; cursor: pointer; font-weight: 400; }
+.modal label.member-pick-row:hover { border-color: #466951; background: #203026; }
+.modal label.member-pick-row input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: #5da477; flex: 0 0 auto; }
+.member-pick-row .avatar { width: 28px; height: 28px; font-size: 10px; }
+.member-pick-copy { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.member-pick-copy strong { font-size: 11px; color: #e4ebe5; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.member-pick-copy small { font-size: 9px; color: #9aa79e; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 760px) { .new-group-btn { display: none; } }

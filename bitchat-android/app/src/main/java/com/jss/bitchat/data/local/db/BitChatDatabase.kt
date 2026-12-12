@@ -2,6 +2,8 @@ package com.jss.bitchat.data.local.db
 
 import androidx.room.Database
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -14,11 +16,21 @@ import kotlinx.serialization.json.Json
         SharedNoteEntity::class,
         FileTransferEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class BitChatDatabase : RoomDatabase() {
     abstract fun bitChatDao(): BitChatDao
+
+    companion object {
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE conversations ADD COLUMN memberListJson TEXT NOT NULL DEFAULT '[]'"
+                )
+            }
+        }
+    }
 }
 
 /**
