@@ -3,6 +3,12 @@
 
     <string name="mesh_notification_channel_name">Mesh session</string>
     <string name="mesh_notification_channel_description">Keeps the BitChat mesh running while the app is in the background</string>
+    <string name="messages_notification_channel_name">Messages</string>
+    <string name="messages_notification_channel_description">Incoming direct chats, group messages, and campus broadcasts</string>
+    <string name="announcements_notification_channel_name">Campus announcements</string>
+    <string name="announcements_notification_channel_description">New campus bulletin announcements received over BLE mesh</string>
+    <string name="notes_notification_channel_name">Shared study notes</string>
+    <string name="notes_notification_channel_description">New study notes and offline files received over BLE mesh</string>
     <string name="mesh_notification_title">JSS BitChat mesh</string>
     <string name="mesh_notification_starting">Starting BLE mesh</string>
     <string name="mesh_notification_failed">Mesh stopped after an error</string>

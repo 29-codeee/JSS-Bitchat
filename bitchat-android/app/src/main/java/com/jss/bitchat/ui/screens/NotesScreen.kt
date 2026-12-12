@@ -64,6 +64,7 @@ private val NOTE_CATEGORIES = listOf("All notes", "Computer Science", "Biology",
 @Composable
 fun NotesScreen(
     notes: List<SharedNoteEntity>,
+    incomingProgress: Map<String, Pair<Int, Int>> = emptyMap(),
     onShareNote: (category: String, title: String, description: String, fileUri: Uri?) -> Unit,
     onNoteClicked: (SharedNoteEntity) -> Unit
 ) {
@@ -132,7 +133,11 @@ fun NotesScreen(
                 }
             } else {
                 items(visibleNotes, key = { it.id }) { note ->
-                    NoteCard(note = note, onClick = { onNoteClicked(note) })
+                    NoteCard(
+                        note = note,
+                        chunkProgress = incomingProgress[note.remoteId],
+                        onClick = { onNoteClicked(note) }
+                    )
                 }
             }
         }
@@ -163,6 +168,7 @@ fun NotesScreen(
 @Composable
 private fun NoteCard(
     note: SharedNoteEntity,
+    chunkProgress: Pair<Int, Int>? = null,
     onClick: () -> Unit
 ) {
     Column(
@@ -204,10 +210,15 @@ private fun NoteCard(
                     )
                 }
             } else if (!note.fileName.isNullOrBlank()) {
+                val progressText = if (chunkProgress != null && chunkProgress.second > 0) {
+                    "Receiving BLE ${chunkProgress.first}/${chunkProgress.second} · Tap to retry"
+                } else {
+                    "Receiving BLE… Tap to retry"
+                }
                 Text(
-                    text = "Receiving BLE…",
+                    text = progressText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = CampusMuted
+                    color = CampusGreenHighlight
                 )
             }
         }

@@ -102,6 +102,7 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
     val transfers by viewModel.transfers.collectAsStateWithLifecycle()
     val meshActivity by viewModel.meshActivity.collectAsStateWithLifecycle()
     val voiceCallState by viewModel.voiceCallState.collectAsStateWithLifecycle()
+    val incomingNoteProgress by viewModel.incomingNoteProgress.collectAsStateWithLifecycle()
 
     var pendingCallPeerHex by remember { mutableStateOf<String?>(null) }
     var pendingAcceptCall by remember { mutableStateOf(false) }
@@ -191,12 +192,27 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
         }
     }
 
+    var notificationPrompted by rememberSaveable { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        // Proceed regardless of whether user enabled notifications
+    }
+
     fun requestPermissionsAndStartMesh() {
         val missing = viewModel.missingPermissions()
         if (missing.isEmpty()) {
+            val optional = viewModel.optionalPermissions()
+            if (optional.isNotEmpty() && !notificationPrompted) {
+                notificationPrompted = true
+                notificationPermissionLauncher.launch(optional.toTypedArray())
+            }
             requestEnableBluetoothOrStart()
         } else {
-            val toRequest = missing + viewModel.optionalPermissions()
+            val optional = viewModel.optionalPermissions()
+            if (optional.isNotEmpty()) notificationPrompted = true
+            val toRequest = missing + optional
             autoPermissionLauncher.launch(toRequest.toTypedArray())
         }
     }
@@ -413,12 +429,13 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
 
                     AppTab.NOTES -> NotesScreen(
                         notes = notes,
+                        incomingProgress = incomingNoteProgress,
                         onShareNote = viewModel::shareNote,
                         onNoteClicked = { note ->
                             if (!note.localFilePath.isNullOrBlank()) {
                                 viewModel.openLocalFile(note.localFilePath, note.mimeType)
                             } else if (!note.fileName.isNullOrBlank() && !note.availableOffline) {
-                                viewModel.showToast("Receiving \"${note.fileName}\" over Bluetooth LE…")
+                                viewModel.requestNoteDownload(note.remoteId)
                             } else {
                                 viewModel.showToast("\"${note.title}\" saved offline (${note.sizeLabel})")
                             }

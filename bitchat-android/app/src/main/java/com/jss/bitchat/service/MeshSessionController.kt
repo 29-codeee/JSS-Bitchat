@@ -123,6 +123,10 @@ class MeshSessionController @Inject constructor(
 
     fun readyPeers(): Set<PeerId> = engine?.readyPeers().orEmpty()
 
+    fun maxOutboundQueueDepth(): Int = engine?.maxOutboundQueueDepth() ?: 0
+
+    fun isAppInForeground(): Boolean = appInForeground
+
     fun isRunning(): Boolean = _state.value is MeshSessionState.Running
 
     fun setAppInForeground(inForeground: Boolean) {

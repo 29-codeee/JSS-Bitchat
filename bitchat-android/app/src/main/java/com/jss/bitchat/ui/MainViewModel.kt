@@ -25,6 +25,7 @@ import com.jss.bitchat.data.repository.ActionResult
 import com.jss.bitchat.data.repository.BitChatRepository
 import com.jss.bitchat.data.repository.MeshActivityItem
 import com.jss.bitchat.data.repository.PickedLocalFile
+import com.jss.bitchat.service.BitChatNotificationHelper
 import com.jss.bitchat.service.MeshForegroundService
 import com.jss.bitchat.service.MeshSessionState
 import com.jss.bitchat.ui.mesh.MeshUiState
@@ -55,7 +56,8 @@ enum class AppTab(val label: String) {
 @HiltViewModel
 class MainViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val repository: BitChatRepository
+    private val repository: BitChatRepository,
+    private val notificationHelper: BitChatNotificationHelper
 ) : ViewModel() {
 
     private val _selectedTab = MutableStateFlow(AppTab.MESSAGES)
@@ -119,6 +121,7 @@ class MainViewModel @Inject constructor(
 
     val meshActivity: StateFlow<List<MeshActivityItem>> = repository.meshActivity
     val voiceCallState: StateFlow<VoiceCallState> = repository.voiceCallState
+    val incomingNoteProgress: StateFlow<Map<String, Pair<Int, Int>>> = repository.incomingNoteProgress
 
     val activeMessages: StateFlow<List<MessageEntity>> = _activeConversationId
         .flatMapLatest { convId ->
@@ -132,6 +135,26 @@ class MainViewModel @Inject constructor(
                 bluetoothStateReceiver,
                 IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
             )
+        }
+        viewModelScope.launch {
+            notificationHelper.navigationEvents.collect { nav ->
+                when (nav.targetTab) {
+                    BitChatNotificationHelper.TAB_ANNOUNCEMENTS -> selectTab(AppTab.ANNOUNCEMENTS)
+                    BitChatNotificationHelper.TAB_NOTES -> selectTab(AppTab.NOTES)
+                    BitChatNotificationHelper.TAB_MESSAGES -> {
+                        if (!nav.conversationId.isNullOrBlank()) {
+                            openConversation(nav.conversationId)
+                        } else {
+                            selectTab(AppTab.MESSAGES)
+                        }
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            _activeConversationId.collect { convId ->
+                repository.setActiveViewingConversation(convId)
+            }
         }
         viewModelScope.launch {
             repository.meshSessionState.collect { sessionState ->
@@ -262,6 +285,12 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             val picked = fileUri?.let { repository.inspectUri(it) }
             emitResult(repository.shareNote(category, title, description, picked))
+        }
+    }
+
+    fun requestNoteDownload(remoteId: String) {
+        viewModelScope.launch {
+            emitResult(repository.requestNoteFileDownload(remoteId))
         }
     }
 

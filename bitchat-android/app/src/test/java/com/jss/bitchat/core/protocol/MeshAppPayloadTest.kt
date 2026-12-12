@@ -105,6 +105,10 @@ class MeshAppPayloadTest {
                 chunkIndex = 0,
                 totalChunks = 2,
                 dataBase64 = "SGVsbG8gSlNTIEJpdENoYXQ="
+            ),
+            MeshAppPayload.FileChunkRequest(
+                transferId = "note-99",
+                missingIndices = listOf(1, 5, 12)
             )
         )
 

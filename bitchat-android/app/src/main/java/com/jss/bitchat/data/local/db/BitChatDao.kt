@@ -191,6 +191,9 @@ interface BitChatDao {
     @Query("SELECT * FROM shared_notes ORDER BY createdAt DESC LIMIT :limit")
     suspend fun getRecentNotes(limit: Int = 10): List<SharedNoteEntity>
 
+    @Query("SELECT * FROM shared_notes WHERE availableOffline = 0 AND fileName IS NOT NULL ORDER BY createdAt DESC LIMIT 10")
+    suspend fun getIncompleteNotes(): List<SharedNoteEntity>
+
     @Query(
         """
         UPDATE shared_notes

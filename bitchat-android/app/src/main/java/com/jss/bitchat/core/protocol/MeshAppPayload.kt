@@ -151,6 +151,17 @@ sealed interface MeshAppPayload {
     ) : MeshAppPayload
 
     /**
+     * Requests missing (or all) chunks of a shared study note or broadcast file
+     * transfer when BLE packets were dropped or the receiver reconnected mid-transfer.
+     */
+    @Serializable
+    @SerialName("file_chunk_request")
+    data class FileChunkRequest(
+        val transferId: String,
+        val missingIndices: List<Int> = emptyList()
+    ) : MeshAppPayload
+
+    /**
      * End-to-end encrypted call control signaling (offer, ringing, accept,
      * decline, end, busy) sent reliably over the BLE mesh.
      */

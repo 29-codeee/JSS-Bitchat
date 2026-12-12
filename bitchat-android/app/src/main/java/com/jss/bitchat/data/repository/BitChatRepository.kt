@@ -30,11 +30,13 @@ import com.jss.bitchat.data.local.db.PeerEntity
 import com.jss.bitchat.data.local.db.RelayHopItem
 import com.jss.bitchat.data.local.db.SharedNoteEntity
 import com.jss.bitchat.data.local.db.TransferFileItem
+import com.jss.bitchat.service.BitChatNotificationHelper
 import com.jss.bitchat.service.MeshSessionController
 import com.jss.bitchat.service.MeshSessionState
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -98,7 +100,8 @@ class BitChatRepository @Inject constructor(
     private val dao: BitChatDao,
     private val session: MeshSessionController,
     private val keyPairStore: LocalKeyPairStore,
-    private val voiceCallManager: BleVoiceCallManager
+    private val voiceCallManager: BleVoiceCallManager,
+    private val notificationHelper: BitChatNotificationHelper
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initMutex = Mutex()
@@ -107,11 +110,21 @@ class BitChatRepository @Inject constructor(
         encodeDefaults = true
     }
 
+    @Volatile
+    private var activeViewingConversationId: String? = null
+
     private val _initialized = MutableStateFlow(false)
     val initialized: StateFlow<Boolean> = _initialized.asStateFlow()
 
     private val _meshActivity = MutableStateFlow<List<MeshActivityItem>>(emptyList())
     val meshActivity: StateFlow<List<MeshActivityItem>> = _meshActivity.asStateFlow()
+
+    private val _incomingNoteProgress = MutableStateFlow<Map<String, Pair<Int, Int>>>(emptyMap())
+    val incomingNoteProgress: StateFlow<Map<String, Pair<Int, Int>>> = _incomingNoteProgress.asStateFlow()
+
+    fun setActiveViewingConversation(conversationId: String?) {
+        activeViewingConversationId = conversationId
+    }
 
     private sealed interface E2eeWrapResult {
         data class Encrypted(val wireBytes: ByteArray) : E2eeWrapResult
@@ -135,12 +148,16 @@ class BitChatRepository @Inject constructor(
         @Volatile var fileName: String? = null,
         @Volatile var totalChunks: Int = 0,
         @Volatile var target: IncomingChunkTarget? = null,
+        @Volatile var lastChunkAtMs: Long = System.currentTimeMillis(),
         val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
         val finalized: AtomicBoolean = AtomicBoolean(false)
     )
 
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
     private val incomingBuffers = ConcurrentHashMap<String, IncomingChunkBuffer>()
+    private val noteSenderByRemoteId = ConcurrentHashMap<String, String>()
+    private val noteRecoveryJobs = ConcurrentHashMap<String, Job>()
+    private val lastChunkServeAt = ConcurrentHashMap<String, Long>()
     private val earlyAcks = ConcurrentHashMap.newKeySet<String>()
     private val groupPacketToMessageId = ConcurrentHashMap<String, Long>()
     private val lastProfileReplyAt = ConcurrentHashMap<String, Long>()
@@ -989,6 +1006,7 @@ class BitChatRepository @Inject constructor(
             session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
             if (noteFileBytes != null && totalChunks > 0) {
                 scope.launch {
+                    delay(250L)
                     streamFileChunks(
                         transferId = remoteId,
                         bytes = noteFileBytes,
@@ -1006,6 +1024,45 @@ class BitChatRepository @Inject constructor(
             )
         }
         return ActionResult.Success("Saved locally — will sync automatically when BLE peers connect")
+    }
+
+    suspend fun requestNoteFileDownload(remoteId: String): ActionResult {
+        ensureInitialized()
+        val note = dao.getNoteByRemoteId(remoteId)
+            ?: return ActionResult.Error("Note not found")
+        if (note.availableOffline && !note.localFilePath.isNullOrBlank()) {
+            return openLocalFile(note.localFilePath, note.mimeType)
+        }
+        if (note.fileName.isNullOrBlank()) {
+            return ActionResult.Success("\"${note.title}\" has no attached file")
+        }
+        if (!session.isRunning() || session.readyPeers().isEmpty()) {
+            return ActionResult.Error("Connect to a nearby BLE peer in the Mesh tab to finish downloading \"${note.fileName}\"")
+        }
+
+        val existingBuffer = incomingBuffers[remoteId]
+        val expectedTotal = existingBuffer?.totalChunks?.takeIf { it > 0 }
+            ?: computeChunkCount(note.sizeBytes.toInt().coerceAtLeast(1))
+        registerIncomingTarget(
+            transferId = remoteId,
+            fileName = note.fileName,
+            totalChunks = expectedTotal,
+            target = IncomingChunkTarget.SharedNoteFile(remoteId)
+        )
+        val buffer = incomingBuffers[remoteId]
+        val received = buffer?.chunks?.size ?: 0
+        if (received >= expectedTotal && buffer != null) {
+            tryFinalizeIncomingBuffer(remoteId, buffer)
+            return ActionResult.Success("\"${note.fileName}\" saved offline!")
+        }
+
+        updateNoteProgress(remoteId, received, expectedTotal)
+        sendMissingChunksRequest(remoteId, expectedTotal, buffer?.chunks?.keys?.toSet().orEmpty())
+        scheduleNoteRecoveryWatchdog(remoteId)
+        return ActionResult.Success(
+            if (received > 0) "Requesting remaining ${expectedTotal - received} chunk(s) of \"${note.fileName}\" over BLE…"
+            else "Requesting \"${note.fileName}\" over Bluetooth LE…"
+        )
     }
 
     suspend fun sendFilesToPeer(peerId: String, files: List<PickedLocalFile>): ActionResult {
@@ -1721,10 +1778,11 @@ class BitChatRepository @Inject constructor(
             is MeshAppPayload.Chat -> handleInboundChat(sourceHex, msgKeyHex, hopsUsed, decoded)
             is MeshAppPayload.GroupSync -> handleInboundGroupSync(sourceHex, hopsUsed, decoded)
             is MeshAppPayload.Announcement -> handleInboundAnnouncement(decoded)
-            is MeshAppPayload.SharedNote -> handleInboundNote(decoded)
+            is MeshAppPayload.SharedNote -> handleInboundNote(sourceHex, decoded)
             is MeshAppPayload.FileOffer -> handleInboundFileOffer(sourceHex, decoded)
             is MeshAppPayload.FileResponse -> handleInboundFileResponse(decoded)
             is MeshAppPayload.FileChunk -> handleInboundFileChunk(decoded)
+            is MeshAppPayload.FileChunkRequest -> handleInboundFileChunkRequest(sourceHex, decoded)
             is MeshAppPayload.CallSignal -> handleInboundCallSignal(sourceHex, hopsUsed, decoded)
             is MeshAppPayload.EncryptedEnvelope -> Unit
             null -> {
@@ -1892,6 +1950,13 @@ class BitChatRepository @Inject constructor(
                 )
             )
             recordActivity("Group synced", "\"${sync.title}\" ($hopsUsed hop(s))")
+            if (existing == null && (!session.isAppInForeground() || activeViewingConversationId != sync.groupId)) {
+                notificationHelper.notifyIncomingMessage(
+                    conversationId = sync.groupId,
+                    title = sync.title,
+                    body = "$actor added you to \"${sync.title}\""
+                )
+            }
         }
     }
 
@@ -1992,14 +2057,34 @@ class BitChatRepository @Inject constructor(
         }
 
         val preview = if (chat.isGroup) "${chat.senderName}: ${chat.text}" else chat.text
+        val resolvedPreview = preview.ifEmpty { "Shared ${chat.attachmentName ?: "file"}" }
+        val isViewingThisChat = session.isAppInForeground() && activeViewingConversationId == convId
         dao.updateConversationPreview(
             conversationId = convId,
-            preview = preview.ifEmpty { "Shared ${chat.attachmentName ?: "file"}" },
+            preview = resolvedPreview,
             displayTime = formatShortTime(chat.sentAtEpochMs),
             lastActivityAt = chat.sentAtEpochMs,
-            unread = true
+            unread = !isViewingThisChat
         )
         recordActivity("Message received", "From ${chat.senderName} ($hopsUsed hop(s))")
+        if (!isViewingThisChat) {
+            val convTitle = if (chat.isGroup) {
+                dao.getConversationById(convId)?.title ?: chat.groupTitle ?: "Group chat"
+            } else {
+                chat.senderName
+            }
+            val notifBody = when {
+                chat.text.isNotBlank() && chat.isGroup -> "${chat.senderName}: ${chat.text}"
+                chat.text.isNotBlank() -> chat.text
+                chat.isGroup -> "${chat.senderName} sent ${chat.attachmentName ?: "a file"}"
+                else -> "Sent ${chat.attachmentName ?: "a file"}"
+            }
+            notificationHelper.notifyIncomingMessage(
+                conversationId = convId,
+                title = convTitle,
+                body = notifBody
+            )
+        }
     }
 
     private suspend fun handleInboundAnnouncement(ann: MeshAppPayload.Announcement) {
@@ -2019,9 +2104,17 @@ class BitChatRepository @Inject constructor(
             )
         )
         recordActivity("Announcement received", "\"${ann.title}\" by ${ann.authorName}")
+        notificationHelper.notifyIncomingAnnouncement(
+            remoteId = ann.remoteId,
+            tag = ann.tag,
+            title = ann.title,
+            authorName = ann.authorName,
+            body = ann.body
+        )
     }
 
-    private suspend fun handleInboundNote(note: MeshAppPayload.SharedNote) {
+    private suspend fun handleInboundNote(sourceHex: String, note: MeshAppPayload.SharedNote) {
+        noteSenderByRemoteId[note.remoteId] = sourceHex
         val expectsFile = note.totalChunks > 0 && !note.fileName.isNullOrBlank()
         val existing = dao.getNoteByRemoteId(note.remoteId)
         if (existing != null) {
@@ -2033,6 +2126,11 @@ class BitChatRepository @Inject constructor(
                     totalChunks = note.totalChunks,
                     target = IncomingChunkTarget.SharedNoteFile(note.remoteId)
                 )
+                val activeBuf = incomingBuffers[note.remoteId]
+                if (activeBuf != null && !activeBuf.finalized.get() && activeBuf.chunks.size < note.totalChunks) {
+                    updateNoteProgress(note.remoteId, activeBuf.chunks.size, note.totalChunks)
+                    scheduleNoteRecoveryWatchdog(note.remoteId)
+                }
             }
             return
         }
@@ -2062,8 +2160,21 @@ class BitChatRepository @Inject constructor(
                 totalChunks = note.totalChunks,
                 target = IncomingChunkTarget.SharedNoteFile(note.remoteId)
             )
+            val activeBuf = incomingBuffers[note.remoteId]
+            if (activeBuf != null && !activeBuf.finalized.get() && activeBuf.chunks.size < note.totalChunks) {
+                updateNoteProgress(note.remoteId, activeBuf.chunks.size, note.totalChunks)
+                scheduleNoteRecoveryWatchdog(note.remoteId)
+            }
         }
         recordActivity("Study note received", "\"${note.title}\" (${note.category})")
+        notificationHelper.notifyIncomingNote(
+            remoteId = note.remoteId,
+            category = note.category,
+            title = note.title,
+            authorName = note.authorName,
+            fileName = note.fileName,
+            readyOffline = !expectsFile
+        )
     }
 
     private suspend fun handleInboundCallSignal(
@@ -2232,6 +2343,7 @@ class BitChatRepository @Inject constructor(
             buffer.totalChunks = chunk.totalChunks
         }
         buffer.chunks[chunk.chunkIndex] = bytes
+        buffer.lastChunkAtMs = System.currentTimeMillis()
 
         val currentTarget = buffer.target
         if (currentTarget is IncomingChunkTarget.FileTransfer && buffer.totalChunks > 0) {
@@ -2246,9 +2358,52 @@ class BitChatRepository @Inject constructor(
                     formatShortTime(System.currentTimeMillis())
                 )
             }
+        } else if (currentTarget is IncomingChunkTarget.SharedNoteFile && buffer.totalChunks > 0) {
+            updateNoteProgress(currentTarget.remoteId, buffer.chunks.size, buffer.totalChunks)
         }
 
         tryFinalizeIncomingBuffer(chunk.transferId, buffer)
+    }
+
+    private suspend fun handleInboundFileChunkRequest(
+        sourceHex: String,
+        request: MeshAppPayload.FileChunkRequest
+    ) {
+        if (!session.isRunning() || session.readyPeers().isEmpty()) return
+        val requesterPeer = runCatching { PeerId(sourceHex) }.getOrNull() ?: return
+        val note = dao.getNoteByRemoteId(request.transferId) ?: return
+        val localPath = note.localFilePath ?: return
+        val file = File(localPath)
+        if (!file.exists() || !file.isFile || file.length() > MAX_BLE_FILE_BYTES) return
+
+        val serveKey = "$sourceHex:${request.transferId}:${request.missingIndices.take(4)}"
+        val now = System.currentTimeMillis()
+        val lastServe = lastChunkServeAt[serveKey] ?: 0L
+        if (now - lastServe < CHUNK_SERVE_COOLDOWN_MS) return
+        lastChunkServeAt[serveKey] = now
+
+        val fileBytes = withContext(Dispatchers.IO) { runCatching { file.readBytes() }.getOrNull() } ?: return
+        val totalChunks = computeChunkCount(fileBytes.size)
+        val indices = if (request.missingIndices.isEmpty()) {
+            (0 until totalChunks).toList()
+        } else {
+            request.missingIndices.filter { it in 0 until totalChunks }.distinct().sorted()
+        }
+        if (indices.isEmpty()) return
+
+        recordActivity(
+            "Resending note chunks",
+            "${note.fileName ?: note.title} (${indices.size}/$totalChunks chunks -> ${sourceHex.take(8)}…)"
+        )
+        scope.launch {
+            streamFileChunks(
+                transferId = request.transferId,
+                bytes = fileBytes,
+                destination = requesterPeer,
+                encryptDirect = false,
+                chunkIndices = indices
+            )
+        }
     }
 
     private suspend fun registerIncomingTarget(
@@ -2306,12 +2461,24 @@ class BitChatRepository @Inject constructor(
             }
 
             is IncomingChunkTarget.SharedNoteFile -> {
+                noteRecoveryJobs.remove(target.remoteId)?.cancel()
+                clearNoteProgress(target.remoteId)
                 dao.updateNoteLocalFile(
                     remoteId = target.remoteId,
                     localFilePath = savedFile.absolutePath,
                     availableOffline = true
                 )
                 recordActivity("Study note file received", "$resolvedName saved offline")
+                dao.getNoteByRemoteId(target.remoteId)?.let { savedNote ->
+                    notificationHelper.notifyIncomingNote(
+                        remoteId = savedNote.remoteId,
+                        category = savedNote.category,
+                        title = savedNote.title,
+                        authorName = savedNote.authorName,
+                        fileName = savedNote.fileName ?: resolvedName,
+                        readyOffline = true
+                    )
+                }
             }
         }
     }
@@ -2320,16 +2487,36 @@ class BitChatRepository @Inject constructor(
         transferId: String,
         bytes: ByteArray,
         destination: PeerId?,
+        encryptDirect: Boolean = true,
+        chunkIndices: List<Int>? = null,
         onProgress: (suspend (sentChunks: Int, totalChunks: Int) -> Unit)? = null
     ): Boolean {
         val chunkSize = MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES
         val totalChunks = computeChunkCount(bytes.size)
+        val indicesToSend = chunkIndices ?: (0 until totalChunks).toList()
         session.setHighThroughputMode(true)
         try {
-            for (index in 0 until totalChunks) {
+            for ((sentIdx, index) in indicesToSend.withIndex()) {
+                // Backpressure: wait while the BLE forwarding queue has >= 6 frames pending
+                // so large notes/files NEVER overflow the 64-frame router queue and drop chunks.
+                var waitedMs = 0L
+                while (
+                    session.isRunning() &&
+                    session.readyPeers().isNotEmpty() &&
+                    session.maxOutboundQueueDepth() >= MAX_QUEUED_CHUNKS_WATERMARK &&
+                    waitedMs < 15_000L
+                ) {
+                    delay(50)
+                    waitedMs += 50
+                }
+                if (!session.isRunning() || session.readyPeers().isEmpty()) {
+                    return false
+                }
+
                 val start = index * chunkSize
                 val end = (start + chunkSize).coerceAtMost(bytes.size)
-                val slice = bytes.copyOfRange(start, end)
+                if (start >= bytes.size && bytes.isNotEmpty()) continue
+                val slice = if (bytes.isEmpty()) ByteArray(0) else bytes.copyOfRange(start, end)
                 val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
                 val chunkPayload = MeshAppPayload.FileChunk(
                     transferId = transferId,
@@ -2338,21 +2525,126 @@ class BitChatRepository @Inject constructor(
                     dataBase64 = b64
                 )
                 if (destination != null) {
-                    val wrapped = wrapForDirectPeer(destination, chunkPayload)
-                    if (wrapped !is E2eeWrapResult.Encrypted) {
-                        return false
+                    val wireBytes = if (encryptDirect) {
+                        val wrapped = wrapForDirectPeer(destination, chunkPayload)
+                        if (wrapped !is E2eeWrapResult.Encrypted) {
+                            return false
+                        }
+                        wrapped.wireBytes
+                    } else {
+                        MeshAppPayloadCodec.encode(chunkPayload)
                     }
-                    session.sendMessage(destination, wrapped.wireBytes) ?: return false
+                    session.sendMessage(destination, wireBytes) ?: return false
                 } else {
                     session.sendBroadcast(MeshAppPayloadCodec.encode(chunkPayload)) ?: return false
                 }
-                onProgress?.invoke(index + 1, totalChunks)
-                delay(40)
+                onProgress?.invoke(sentIdx + 1, indicesToSend.size)
+                delay(60)
             }
             return true
         } finally {
             if (voiceCallManager.callState.value !is VoiceCallState.Active) {
                 session.setHighThroughputMode(false)
+            }
+        }
+    }
+
+    private fun updateNoteProgress(remoteId: String, received: Int, total: Int) {
+        if (total <= 0) return
+        _incomingNoteProgress.update { current ->
+            current + (remoteId to (received.coerceAtMost(total) to total))
+        }
+    }
+
+    private fun clearNoteProgress(remoteId: String) {
+        _incomingNoteProgress.update { current -> current - remoteId }
+    }
+
+    private suspend fun sendMissingChunksRequest(
+        remoteId: String,
+        totalChunks: Int,
+        haveIndices: Set<Int>
+    ) {
+        if (!session.isRunning() || session.readyPeers().isEmpty()) return
+        val missing = if (haveIndices.isEmpty()) {
+            emptyList()
+        } else {
+            (0 until totalChunks).filter { it !in haveIndices }.take(MAX_RECOVERY_BATCH_CHUNKS)
+        }
+        val requestPayload = MeshAppPayload.FileChunkRequest(
+            transferId = remoteId,
+            missingIndices = missing
+        )
+        val encoded = MeshAppPayloadCodec.encode(requestPayload)
+        val knownSender = noteSenderByRemoteId[remoteId]?.let { runCatching { PeerId(it) }.getOrNull() }
+        if (knownSender != null) {
+            session.sendMessage(knownSender, encoded)
+        } else {
+            session.sendBroadcast(encoded)
+        }
+    }
+
+    private fun scheduleNoteRecoveryWatchdog(remoteId: String) {
+        noteRecoveryJobs[remoteId]?.cancel()
+        noteRecoveryJobs[remoteId] = scope.launch {
+            var stallAttempts = 0
+            while (stallAttempts < 6) {
+                delay(3_500L)
+                val buffer = incomingBuffers[remoteId] ?: break
+                if (buffer.finalized.get()) break
+                val total = buffer.totalChunks
+                if (total <= 0 || buffer.chunks.size >= total) break
+
+                val quietMs = System.currentTimeMillis() - buffer.lastChunkAtMs
+                if (quietMs < 3_000L) {
+                    // Chunks are still actively streaming in; reset stall counter
+                    stallAttempts = 0
+                    continue
+                }
+                if (!session.isRunning() || session.readyPeers().isEmpty()) {
+                    continue
+                }
+                stallAttempts++
+                sendMissingChunksRequest(remoteId, total, buffer.chunks.keys.toSet())
+                recordActivity(
+                    "Recovering study note",
+                    "Requested missing chunks (${buffer.chunks.size}/$total received)"
+                )
+            }
+            noteRecoveryJobs.remove(remoteId)
+        }
+    }
+
+    private suspend fun requestIncompleteNotesFromPeer(peerHex: String) {
+        if (!session.isRunning() || session.readyPeers().isEmpty()) return
+        val targetPeer = runCatching { PeerId(peerHex) }.getOrNull() ?: return
+        val incomplete = dao.getIncompleteNotes()
+        for (note in incomplete) {
+            val fileName = note.fileName ?: continue
+            val existingBuffer = incomingBuffers[note.remoteId]
+            val expectedTotal = existingBuffer?.totalChunks?.takeIf { it > 0 }
+                ?: computeChunkCount(note.sizeBytes.toInt().coerceAtLeast(1))
+            registerIncomingTarget(
+                transferId = note.remoteId,
+                fileName = fileName,
+                totalChunks = expectedTotal,
+                target = IncomingChunkTarget.SharedNoteFile(note.remoteId)
+            )
+            val have = incomingBuffers[note.remoteId]?.chunks?.keys?.toSet().orEmpty()
+            if (have.size < expectedTotal) {
+                updateNoteProgress(note.remoteId, have.size, expectedTotal)
+                val missing = if (have.isEmpty()) {
+                    emptyList()
+                } else {
+                    (0 until expectedTotal).filter { it !in have }.take(MAX_RECOVERY_BATCH_CHUNKS)
+                }
+                val req = MeshAppPayload.FileChunkRequest(
+                    transferId = note.remoteId,
+                    missingIndices = missing
+                )
+                session.sendMessage(targetPeer, MeshAppPayloadCodec.encode(req))
+                scheduleNoteRecoveryWatchdog(note.remoteId)
+                delay(120)
             }
         }
     }
@@ -2492,6 +2784,7 @@ class BitChatRepository @Inject constructor(
                 syncedCount++
             }
             if (fileBytes != null && totalChunks > 0) {
+                delay(250L)
                 streamFileChunks(
                     transferId = note.remoteId,
                     bytes = fileBytes,
@@ -2500,6 +2793,8 @@ class BitChatRepository @Inject constructor(
             }
             delay(80)
         }
+
+        requestIncompleteNotesFromPeer(peerHex)
 
         if (syncedCount > 0) {
             recordActivity("Offline sync complete", "Shared $syncedCount announcement/note item(s) across mesh")
@@ -2729,6 +3024,9 @@ class BitChatRepository @Inject constructor(
     companion object {
         const val MAX_BLE_FILE_BYTES: Int = 512 * 1024
         private const val PROFILE_REPLY_COOLDOWN_MS: Long = 10_000L
+        private const val MAX_QUEUED_CHUNKS_WATERMARK: Int = 6
+        private const val MAX_RECOVERY_BATCH_CHUNKS: Int = 32
+        private const val CHUNK_SERVE_COOLDOWN_MS: Long = 2_000L
 
         fun formatShortTime(epochMs: Long): String {
             return SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(epochMs))

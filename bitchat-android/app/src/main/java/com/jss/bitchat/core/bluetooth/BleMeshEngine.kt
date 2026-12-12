@@ -68,6 +68,12 @@ class BleMeshEngine(
 
     fun readyPeers(): Set<PeerId> = transport.connectedPeers()
 
+    fun maxOutboundQueueDepth(): Int {
+        val peers = transport.connectedPeers()
+        if (peers.isEmpty()) return 0
+        return peers.maxOf { peer -> router.forwardingQueue.queueSize(peer) }
+    }
+
     fun setAppInForeground(inForeground: Boolean) {
         connectionManager.setAppInForeground(inForeground)
     }
