@@ -225,3 +225,9 @@ body { background: #111713; color: #e4ebe5; }
 .member-pick-copy strong { font-size: 11px; color: #e4ebe5; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .member-pick-copy small { font-size: 9px; color: #9aa79e; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @media (max-width: 760px) { .new-group-btn { display: none; } }
+.chat-delete-btn { padding: 6px 9px; font-size: 9px; margin-right: 4px; color: #d79c95; border-color: #4a2f2c; background: #251a19; }
+.chat-delete-btn:hover { background: #332120; }
+.danger-link { color: #d79c95 !important; margin-left: 8px !important; }
+.danger-link:hover { color: #f0b5ae !important; }
+.msg-delete-btn { border: 0; background: none; color: #9aa79e; font-size: 8px; cursor: pointer; padding: 0 3px; opacity: 0.7; }
+.msg-delete-btn:hover { color: #d79c95; opacity: 1; }

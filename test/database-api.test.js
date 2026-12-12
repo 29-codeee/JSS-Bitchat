@@ -229,4 +229,57 @@ describe("JSS BitChat Real PostgreSQL Database & REST API", () => {
       .expect(200);
     assert.equal(ananyaAfterLeave.body.conversations.some((c) => c.id === groupId), false);
   });
+
+  it("deletes messages, chats, announcements, notes, and file transfers", async () => {
+    const grp = await request(app)
+      .post("/api/conversations")
+      .set("x-user-id", userShreya.id)
+      .send({ isGroup: true, title: "Temp Group", memberIds: [userSanjay.id] })
+      .expect(201);
+    const msg = await request(app)
+      .post(`/api/conversations/${grp.body.id}/messages`)
+      .set("x-user-id", userShreya.id)
+      .send({ text: "Delete me" })
+      .expect(201);
+    await request(app).delete(`/api/messages/${msg.body.message.id}`).expect(200);
+    const msgsAfter = await request(app).get(`/api/conversations/${grp.body.id}/messages`).expect(200);
+    assert.equal(msgsAfter.body.messages.some((m) => m.id === msg.body.message.id), false);
+
+    await request(app).delete(`/api/conversations/${grp.body.id}`).expect(200);
+    const convsAfter = await request(app).get("/api/conversations").set("x-user-id", userShreya.id).expect(200);
+    assert.equal(convsAfter.body.conversations.some((c) => c.id === grp.body.id), false);
+
+    const ann = await request(app)
+      .post("/api/announcements")
+      .set("x-user-id", userShreya.id)
+      .send({ tag: "Community", title: "Temp Ann", text: "To be deleted" })
+      .expect(201);
+    await request(app).delete(`/api/announcements/${ann.body.announcement.id}`).expect(200);
+    const annsAfter = await request(app).get("/api/announcements").expect(200);
+    assert.equal(annsAfter.body.announcements.some((a) => a.id === ann.body.announcement.id), false);
+
+    const note = await request(app)
+      .post("/api/notes")
+      .set("x-user-id", userShreya.id)
+      .send({ category: "Mathematics", title: "Temp Note", text: "To be deleted" })
+      .expect(201);
+    await request(app).delete(`/api/notes/${note.body.note.id}`).expect(200);
+    const notesAfter = await request(app).get("/api/notes").expect(200);
+    assert.equal(notesAfter.body.notes.some((n) => n.id === note.body.note.id), false);
+
+    const tx = await request(app)
+      .post("/api/transfers")
+      .set("x-user-id", userShreya.id)
+      .send({
+        direction: "outgoing",
+        peerId: userSanjay.id,
+        files: [{ name: "temp.txt", size: 10, type: "text/plain" }],
+        status: "waiting",
+        progress: 100,
+      })
+      .expect(201);
+    await request(app).delete(`/api/transfers/${tx.body.transfer.id}`).expect(200);
+    const txAfter = await request(app).get("/api/transfers").set("x-user-id", userShreya.id).expect(200);
+    assert.equal(txAfter.body.transfers.some((t) => t.id === tx.body.transfer.id), false);
+  });
 });

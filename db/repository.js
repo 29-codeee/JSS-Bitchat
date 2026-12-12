@@ -1027,6 +1027,78 @@ export function createRepository(db) {
     };
   }
 
+  async function deleteConversation(conversationId) {
+    return db.withTransaction(async (client) => {
+      const check = await client.query(`SELECT id, title FROM conversations WHERE id = $1`, [conversationId]);
+      if (!check.rows.length) return null;
+
+      if (conversationId === "campus-broadcast") {
+        await client.query(`DELETE FROM messages WHERE conversation_id = $1`, [conversationId]);
+        await client.query(
+          `UPDATE conversations
+           SET last_message_preview = 'Chat cleared', display_time = '', unread = FALSE
+           WHERE id = $1`,
+          [conversationId]
+        );
+        return { id: conversationId, cleared: true, deleted: false };
+      }
+
+      await client.query(`DELETE FROM conversations WHERE id = $1`, [conversationId]);
+      return { id: conversationId, cleared: false, deleted: true };
+    });
+  }
+
+  async function deleteMessage(messageId) {
+    return db.withTransaction(async (client) => {
+      const msgRes = await client.query(
+        `DELETE FROM messages WHERE id = $1 RETURNING id, conversation_id`,
+        [messageId]
+      );
+      if (!msgRes.rows.length) return null;
+      const convId = msgRes.rows[0].conversation_id;
+      const latest = await client.query(
+        `SELECT m.body, m.display_time, a.file_name
+         FROM messages m
+         LEFT JOIN message_attachments a ON a.message_id = m.id
+         WHERE m.conversation_id = $1 AND m.entry_type = 'message'
+         ORDER BY m.created_at DESC, m.id DESC
+         LIMIT 1`,
+        [convId]
+      );
+      const last = latest.rows[0];
+      const preview = last ? (last.body || (last.file_name ? `Shared ${last.file_name}` : "No messages yet")) : "No messages yet";
+      await client.query(
+        `UPDATE conversations SET last_message_preview = $2, display_time = $3 WHERE id = $1`,
+        [convId, preview, last?.display_time || ""]
+      );
+      return { id: Number(messageId), conversationId: convId, deleted: true };
+    });
+  }
+
+  async function deleteAnnouncement(announcementId) {
+    const { rows } = await db.query(
+      `DELETE FROM announcements WHERE id = $1 RETURNING id`,
+      [announcementId]
+    );
+    return rows.length ? { id: Number(announcementId), deleted: true } : null;
+  }
+
+  async function deleteNote(noteId) {
+    const { rows } = await db.query(
+      `DELETE FROM shared_notes WHERE id = $1 RETURNING id`,
+      [noteId]
+    );
+    return rows.length ? { id: Number(noteId), deleted: true } : null;
+  }
+
+  async function deleteTransfer(transferId) {
+    const { rows } = await db.query(
+      `DELETE FROM file_transfers WHERE id = $1 RETURNING id`,
+      [transferId]
+    );
+    return rows.length ? { id: transferId, deleted: true } : null;
+  }
+
   async function clearCompletedTransfers(currentUserId = null) {
     const { rows } = await db.query(
       `DELETE FROM file_transfers
@@ -1122,18 +1194,23 @@ export function createRepository(db) {
     syncMeshPeer,
     listConversations,
     createConversation,
+    deleteConversation,
     addGroupMembers,
     removeGroupMember,
     markConversationRead,
     listMessages,
     createMessage,
+    deleteMessage,
     listAnnouncements,
     createAnnouncement,
+    deleteAnnouncement,
     listNotes,
     createNote,
+    deleteNote,
     listTransfers,
     createTransfer,
     updateTransferStatus,
+    deleteTransfer,
     clearCompletedTransfers,
   };
 }

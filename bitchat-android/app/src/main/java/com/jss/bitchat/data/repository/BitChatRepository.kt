@@ -158,6 +158,7 @@ class BitChatRepository @Inject constructor(
     private val noteSenderByRemoteId = ConcurrentHashMap<String, String>()
     private val noteRecoveryJobs = ConcurrentHashMap<String, Job>()
     private val lastChunkServeAt = ConcurrentHashMap<String, Long>()
+    private val deletedRemoteIds = ConcurrentHashMap.newKeySet<String>()
     private val earlyAcks = ConcurrentHashMap.newKeySet<String>()
     private val groupPacketToMessageId = ConcurrentHashMap<String, Long>()
     private val lastProfileReplyAt = ConcurrentHashMap<String, Long>()
@@ -1212,6 +1213,104 @@ class BitChatRepository @Inject constructor(
         dao.clearCompletedTransfers()
     }
 
+    suspend fun deleteConversation(conversationId: String): ActionResult {
+        ensureInitialized()
+        val conv = dao.getConversationById(conversationId)
+            ?: return ActionResult.Error("Chat not found")
+        val msgs = dao.getMessagesForConversation(conversationId)
+        msgs.forEach { msg -> deleteLocalFileIfOwned(msg.attachmentLocalPath) }
+        dao.deleteMessagesForConversation(conversationId)
+
+        if (conversationId == BitChatInitialData.CAMPUS_BROADCAST_ID) {
+            dao.updateConversationPreview(
+                conversationId = conversationId,
+                preview = "Chat cleared",
+                displayTime = "",
+                lastActivityAt = System.currentTimeMillis(),
+                unread = false
+            )
+            recordActivity("Chat cleared", "Cleared messages in ${conv.title}")
+            return ActionResult.Success("Cleared messages in ${conv.title}")
+        }
+
+        dao.deleteConversation(conversationId)
+        recordActivity("Chat deleted", "Deleted \"${conv.title}\"")
+        return ActionResult.Success("Deleted chat \"${conv.title}\"")
+    }
+
+    suspend fun deleteMessage(messageId: Long): ActionResult {
+        ensureInitialized()
+        val msg = dao.getMessageById(messageId)
+            ?: return ActionResult.Error("Message not found")
+        deleteLocalFileIfOwned(msg.attachmentLocalPath)
+        dao.deleteMessageById(messageId)
+
+        val remaining = dao.getMessagesForConversation(msg.conversationId)
+        val last = remaining.lastOrNull { it.entryType == "message" }
+        val preview = when {
+            last == null -> "No messages yet"
+            !last.body.isNullOrBlank() -> last.body
+            !last.attachmentName.isNullOrBlank() -> "Shared ${last.attachmentName}"
+            else -> "No messages yet"
+        }
+        dao.updateConversationPreview(
+            conversationId = msg.conversationId,
+            preview = preview,
+            displayTime = last?.displayTime.orEmpty(),
+            lastActivityAt = last?.createdAt ?: System.currentTimeMillis(),
+            unread = false
+        )
+        return ActionResult.Success("Message deleted")
+    }
+
+    suspend fun deleteAnnouncement(id: Long): ActionResult {
+        ensureInitialized()
+        val ann = dao.getAnnouncementById(id)
+            ?: return ActionResult.Error("Announcement not found")
+        deletedRemoteIds.add(ann.remoteId)
+        dao.deleteAnnouncementById(id)
+        recordActivity("Announcement deleted", "Deleted \"${ann.title}\"")
+        return ActionResult.Success("Deleted announcement")
+    }
+
+    suspend fun deleteNote(id: Long): ActionResult {
+        ensureInitialized()
+        val note = dao.getNoteById(id)
+            ?: return ActionResult.Error("Note not found")
+        deletedRemoteIds.add(note.remoteId)
+        noteRecoveryJobs.remove(note.remoteId)?.cancel()
+        incomingBuffers.remove(note.remoteId)
+        noteSenderByRemoteId.remove(note.remoteId)
+        clearNoteProgress(note.remoteId)
+        deleteLocalFileIfOwned(note.localFilePath)
+        dao.deleteNoteById(id)
+        recordActivity("Note deleted", "Deleted \"${note.title}\"")
+        return ActionResult.Success("Deleted note \"${note.title}\"")
+    }
+
+    suspend fun deleteFileTransfer(transferId: String): ActionResult {
+        ensureInitialized()
+        val transfer = dao.getTransferById(transferId)
+            ?: return ActionResult.Error("Transfer not found")
+        outgoingFiles.remove(transferId)
+        incomingBuffers.remove(transferId)
+        deleteLocalFileIfOwned(transfer.localFilePath)
+        dao.deleteTransferById(transferId)
+        recordActivity("File transfer deleted", "Removed transfer with ${transfer.peerName}")
+        return ActionResult.Success("Deleted shared file entry")
+    }
+
+    private fun deleteLocalFileIfOwned(path: String?) {
+        if (path.isNullOrBlank()) return
+        runCatching {
+            val file = File(path)
+            val ownedDir = File(context.filesDir, "bitchat_files").canonicalPath
+            if (file.exists() && file.canonicalPath.startsWith(ownedDir)) {
+                file.delete()
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Offline Bluetooth LE Voice Calling (E2E Encrypted)
     // -------------------------------------------------------------------------
@@ -2088,6 +2187,7 @@ class BitChatRepository @Inject constructor(
     }
 
     private suspend fun handleInboundAnnouncement(ann: MeshAppPayload.Announcement) {
+        if (ann.remoteId in deletedRemoteIds) return
         if (dao.getAnnouncementByRemoteId(ann.remoteId) != null) return
         dao.insertAnnouncement(
             AnnouncementEntity(
@@ -2114,6 +2214,7 @@ class BitChatRepository @Inject constructor(
     }
 
     private suspend fun handleInboundNote(sourceHex: String, note: MeshAppPayload.SharedNote) {
+        if (note.remoteId in deletedRemoteIds) return
         noteSenderByRemoteId[note.remoteId] = sourceHex
         val expectsFile = note.totalChunks > 0 && !note.fileName.isNullOrBlank()
         val existing = dao.getNoteByRemoteId(note.remoteId)
@@ -2588,7 +2689,7 @@ class BitChatRepository @Inject constructor(
         noteRecoveryJobs[remoteId]?.cancel()
         noteRecoveryJobs[remoteId] = scope.launch {
             var stallAttempts = 0
-            while (stallAttempts < 6) {
+            while (stallAttempts < 20) {
                 delay(3_500L)
                 val buffer = incomingBuffers[remoteId] ?: break
                 if (buffer.finalized.get()) break
@@ -3025,7 +3126,7 @@ class BitChatRepository @Inject constructor(
         const val MAX_BLE_FILE_BYTES: Int = 512 * 1024
         private const val PROFILE_REPLY_COOLDOWN_MS: Long = 10_000L
         private const val MAX_QUEUED_CHUNKS_WATERMARK: Int = 6
-        private const val MAX_RECOVERY_BATCH_CHUNKS: Int = 32
+        private const val MAX_RECOVERY_BATCH_CHUNKS: Int = 16
         private const val CHUNK_SERVE_COOLDOWN_MS: Long = 2_000L
 
         fun formatShortTime(epochMs: Long): String {

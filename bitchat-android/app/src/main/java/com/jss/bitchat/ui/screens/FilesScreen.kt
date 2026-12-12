@@ -23,8 +23,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -76,11 +78,13 @@ fun FilesScreen(
     onSendFiles: (peerId: String, files: List<PickedLocalFile>) -> Unit,
     onRespondTransfer: (transferId: String, accept: Boolean) -> Unit,
     onClearHistory: () -> Unit,
+    onDeleteTransfer: (String) -> Unit = {},
     onOpenTransferFile: (String?) -> Unit,
     onGoToMesh: () -> Unit
 ) {
     var shareMode by remember { mutableStateOf("send") }
     var selectedFiles by remember { mutableStateOf<List<PickedLocalFile>>(emptyList()) }
+    var pendingDeleteTransfer by remember { mutableStateOf<FileTransferEntity?>(null) }
     var selectedPeerId by remember(peers) {
         mutableStateOf(peers.firstOrNull { it.isBleConnected }?.id ?: peers.firstOrNull()?.id.orEmpty())
     }
@@ -357,7 +361,8 @@ fun FilesScreen(
                     TransferCard(
                         transfer = transfer,
                         onAccept = { onRespondTransfer(transfer.id, true) },
-                        onDecline = { onRespondTransfer(transfer.id, false) }
+                        onDecline = { onRespondTransfer(transfer.id, false) },
+                        onDeleteClick = { pendingDeleteTransfer = transfer }
                     )
                 }
             } else {
@@ -404,11 +409,43 @@ fun FilesScreen(
                         transfer = transfer,
                         onAccept = {},
                         onDecline = {},
-                        onOpenFile = { onOpenTransferFile(transfer.localFilePath) }
+                        onOpenFile = { onOpenTransferFile(transfer.localFilePath) },
+                        onDeleteClick = { pendingDeleteTransfer = transfer }
                     )
                 }
             }
         }
+    }
+
+    pendingDeleteTransfer?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteTransfer = null },
+            containerColor = CampusSurface,
+            title = { Text("Delete shared file?", color = CampusInk) },
+            text = {
+                Text(
+                    text = "Remove this file transfer with ${target.peerName} and any saved copy from this device?",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CampusMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteTransfer(target.id)
+                        pendingDeleteTransfer = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CampusErrorText)
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteTransfer = null }) {
+                    Text("Cancel", color = CampusMuted)
+                }
+            }
+        )
     }
 }
 
@@ -472,7 +509,8 @@ private fun TransferCard(
     transfer: FileTransferEntity,
     onAccept: () -> Unit,
     onDecline: () -> Unit,
-    onOpenFile: () -> Unit = {}
+    onOpenFile: () -> Unit = {},
+    onDeleteClick: () -> Unit = {}
 ) {
     val files = remember(transfer.filesJson) {
         runCatching { filesJsonCodec.decodeFromString<List<TransferFileItem>>(transfer.filesJson) }
@@ -516,11 +554,23 @@ private fun TransferCard(
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = badgeFg,
+                maxLines = 1,
                 modifier = Modifier
                     .clip(RoundedCornerShape(16.dp))
                     .background(badgeBg)
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             )
+            IconButton(
+                onClick = onDeleteClick,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Delete transfer",
+                    tint = CampusErrorText,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
 
         files.forEach { f ->

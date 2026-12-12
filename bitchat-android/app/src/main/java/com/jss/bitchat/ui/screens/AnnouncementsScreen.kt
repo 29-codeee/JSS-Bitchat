@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -24,6 +26,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -45,6 +48,7 @@ import com.jss.bitchat.ui.components.EmptyStateBox
 import com.jss.bitchat.ui.theme.CampusAmberBg
 import com.jss.bitchat.ui.theme.CampusAmberText
 import com.jss.bitchat.ui.theme.CampusBorder
+import com.jss.bitchat.ui.theme.CampusErrorText
 import com.jss.bitchat.ui.theme.CampusGreen
 import com.jss.bitchat.ui.theme.CampusGreenHighlight
 import com.jss.bitchat.ui.theme.CampusGreenSoft
@@ -58,9 +62,11 @@ private val ANNOUNCEMENT_TAGS = listOf("Campus update", "Academic", "Community")
 @Composable
 fun AnnouncementsScreen(
     announcements: List<AnnouncementEntity>,
-    onPostAnnouncement: (tag: String, title: String, body: String) -> Unit
+    onPostAnnouncement: (tag: String, title: String, body: String) -> Unit,
+    onDeleteAnnouncement: (Long) -> Unit = {}
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<AnnouncementEntity?>(null) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -99,7 +105,10 @@ fun AnnouncementsScreen(
                 }
             } else {
                 items(announcements, key = { it.id }) { item ->
-                    AnnouncementCard(item)
+                    AnnouncementCard(
+                        item = item,
+                        onDeleteClick = { pendingDelete = item }
+                    )
                 }
             }
         }
@@ -125,10 +134,44 @@ fun AnnouncementsScreen(
             }
         )
     }
+
+    pendingDelete?.let { ann ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = CampusSurface,
+            title = { Text("Delete announcement?", color = CampusInk) },
+            text = {
+                Text(
+                    text = "Remove \"${ann.title}\" from this device?",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CampusMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteAnnouncement(ann.id)
+                        pendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CampusErrorText)
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel", color = CampusMuted)
+                }
+            }
+        )
+    }
 }
 
 @Composable
-private fun AnnouncementCard(item: AnnouncementEntity) {
+private fun AnnouncementCard(
+    item: AnnouncementEntity,
+    onDeleteClick: () -> Unit
+) {
     val isAcademic = item.tag.equals("Academic", ignoreCase = true)
     val cardBg = if (item.featured) CampusGreenSoft else CampusSurface
 
@@ -143,24 +186,39 @@ private fun AnnouncementCard(item: AnnouncementEntity) {
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = item.tag.uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = if (isAcademic) CampusAmberText else CampusGreenHighlight,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(if (isAcademic) CampusAmberBg else CampusSurfaceElevated)
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-            )
+            Box(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.tag.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isAcademic) CampusAmberText else CampusGreenHighlight,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (isAcademic) CampusAmberBg else CampusSurfaceElevated)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
             Text(
                 text = item.displayDate,
                 style = MaterialTheme.typography.labelSmall,
-                color = CampusMuted
+                color = CampusMuted,
+                maxLines = 1
             )
+            IconButton(
+                onClick = onDeleteClick,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Delete announcement",
+                    tint = CampusErrorText,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
 
         Text(

@@ -403,6 +403,12 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                     onLeaveGroup = {
                         viewModel.leaveGroup(activeConversation.id)
                     },
+                    onDeleteConversation = {
+                        viewModel.deleteConversation(activeConversation.id)
+                    },
+                    onDeleteMessage = { msgId ->
+                        viewModel.deleteMessage(msgId)
+                    },
                     onRetryMessage = { msgId ->
                         viewModel.retryMessage(msgId)
                     },
@@ -419,18 +425,21 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                         onSelectConversation = viewModel::openConversation,
                         onStartPeerChat = viewModel::openChatWithPeer,
                         onCreateGroup = viewModel::createGroup,
+                        onDeleteConversation = viewModel::deleteConversation,
                         onGoToMesh = { viewModel.selectTab(AppTab.MESH) }
                     )
 
                     AppTab.ANNOUNCEMENTS -> AnnouncementsScreen(
                         announcements = announcements,
-                        onPostAnnouncement = viewModel::postAnnouncement
+                        onPostAnnouncement = viewModel::postAnnouncement,
+                        onDeleteAnnouncement = viewModel::deleteAnnouncement
                     )
 
                     AppTab.NOTES -> NotesScreen(
                         notes = notes,
                         incomingProgress = incomingNoteProgress,
                         onShareNote = viewModel::shareNote,
+                        onDeleteNote = viewModel::deleteNote,
                         onNoteClicked = { note ->
                             if (!note.localFilePath.isNullOrBlank()) {
                                 viewModel.openLocalFile(note.localFilePath, note.mimeType)
@@ -449,6 +458,7 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                         onSendFiles = viewModel::sendFiles,
                         onRespondTransfer = viewModel::respondToTransfer,
                         onClearHistory = viewModel::clearCompletedTransfers,
+                        onDeleteTransfer = viewModel::deleteFileTransfer,
                         onOpenTransferFile = { path -> viewModel.openLocalFile(path, null) },
                         onGoToMesh = { viewModel.selectTab(AppTab.MESH) }
                     )

@@ -231,7 +231,7 @@ function renderMessage(message) {
     bubbleHtml += `<div class="message-bubble">${escapeHtml(message.text)}</div>`;
   }
 
-  return `<div class="message-row ${isMine ? "mine" : ""}">${senderAvatar}<div class="message-content">${isMine ? "" : `<span class="message-sender">${escapeHtml(message.senderName || "Campus member")}</span>`}${bubbleHtml}<div class="message-meta">${escapeHtml(message.time)}${isMine ? ' <span class="read-mark">✓✓</span>' : ""}</div></div></div>`;
+  return `<div class="message-row ${isMine ? "mine" : ""}">${senderAvatar}<div class="message-content">${isMine ? "" : `<span class="message-sender">${escapeHtml(message.senderName || "Campus member")}</span>`}${bubbleHtml}<div class="message-meta">${escapeHtml(message.time)}${isMine ? ' <span class="read-mark">✓✓</span>' : ""}<button type="button" class="msg-delete-btn" data-action="delete-message" data-message-id="${escapeHtml(message.id)}" title="Delete message">Delete</button></div></div></div>`;
 }
 
 function renderSharedFiles(person) {
@@ -308,6 +308,7 @@ function renderMessages() {
       <div class="chat-heading">${avatar(person)}<div class="chat-person"><strong>${escapeHtml(person.name)}</strong><small><span class="online-dot"></span>${escapeHtml(person.status)}</small></div>
         <div class="chat-actions">
           ${isCustomGroup ? `<button class="secondary-button chat-add-btn" data-action="add-group-members" title="Add people to group">+ Add people</button>` : ""}
+          <button class="secondary-button chat-delete-btn" data-action="delete-chat" title="${person.id === "campus-broadcast" ? "Clear messages" : "Delete chat"}">${person.id === "campus-broadcast" ? "Clear chat" : "Delete chat"}</button>
           <button class="icon-button" aria-label="Search conversation" data-action="search-chat"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4 4"/></svg></button>
         </div>
       </div>
@@ -320,13 +321,13 @@ function renderMessages() {
 }
 
 function renderAnnouncements() {
-  return `<div class="page-content"><div class="page-heading"><div><div class="eyebrow">Campus bulletin</div><h1>Announcements</h1><p>Real campus updates persisted in PostgreSQL and synced live.</p></div><button class="primary-button" data-action="new-announcement"><span>＋</span> Post an update</button></div>${announcements.length ? `<div class="announcement-grid">${announcements.map((item) => `<article class="announcement-card ${item.featured ? "featured" : ""}"><div class="card-topline"><span class="tag ${item.tag === "Academic" ? "orange" : ""}">${escapeHtml(item.tag)}</span><time class="card-date">${escapeHtml(item.date)}</time></div><h2>${escapeHtml(item.title)}</h2><p>${escapeHtml(item.text)}</p><div class="announcement-footer"><span class="avatar ${escapeHtml(item.color)}">${escapeHtml(item.initials)}</span><span>Posted by <strong>${escapeHtml(item.author)}</strong></span><button class="card-action" data-action="announcement-share">Copy ↗</button></div></article>`).join("")}</div>` : '<div class="empty-state">No announcements posted yet. Click "Post an update" to publish the first one.</div>'}</div>`;
+  return `<div class="page-content"><div class="page-heading"><div><div class="eyebrow">Campus bulletin</div><h1>Announcements</h1><p>Real campus updates persisted in PostgreSQL and synced live.</p></div><button class="primary-button" data-action="new-announcement"><span>＋</span> Post an update</button></div>${announcements.length ? `<div class="announcement-grid">${announcements.map((item) => `<article class="announcement-card ${item.featured ? "featured" : ""}"><div class="card-topline"><span class="tag ${item.tag === "Academic" ? "orange" : ""}">${escapeHtml(item.tag)}</span><time class="card-date">${escapeHtml(item.date)}</time></div><h2>${escapeHtml(item.title)}</h2><p>${escapeHtml(item.text)}</p><div class="announcement-footer"><span class="avatar ${escapeHtml(item.color)}">${escapeHtml(item.initials)}</span><span>Posted by <strong>${escapeHtml(item.author)}</strong></span><button class="card-action" data-action="announcement-share">Copy ↗</button><button class="card-action danger-link" data-action="delete-announcement" data-announcement-id="${escapeHtml(item.id)}">Delete</button></div></article>`).join("")}</div>` : '<div class="empty-state">No announcements posted yet. Click "Post an update" to publish the first one.</div>'}</div>`;
 }
 
 function renderNotes(category = activeNoteCategory) {
   activeNoteCategory = category;
   const visible = category === "All notes" ? notes : notes.filter((n) => n.category === category);
-  return `<div class="page-content"><div class="page-heading"><div><div class="eyebrow">Knowledge, passed along</div><h1>Shared notes</h1><p>Upload real study PDFs and notes so classmates can download them anytime.</p></div><button class="primary-button" data-action="upload-note"><span>＋</span> Share notes</button></div><div class="note-toolbar"><div class="note-categories">${["All notes", "Computer Science", "Biology", "Mathematics"].map((item) => `<button class="category-chip ${category === item ? "active" : ""}" data-category="${item}">${item}</button>`).join("")}</div></div>${visible.length ? `<div class="notes-grid">${visible.map((note) => `<article class="note-card" data-note-url="${escapeHtml(note.fileUrl || "")}" data-note-name="${escapeHtml(note.fileName || note.title)}" tabindex="0"><span class="note-type">${escapeHtml(note.type)} · ${escapeHtml(note.category)}</span><h2>${escapeHtml(note.title)}</h2><p>${escapeHtml(note.text)}</p><div class="note-meta"><span class="avatar ${escapeHtml(note.color)}">${escapeHtml(note.initials)}</span><strong>${escapeHtml(note.author)}</strong><span>${escapeHtml(note.date)} · ${escapeHtml(note.size)}${note.fileUrl ? " · ↓" : ""}</span></div></article>`).join("")}</div>` : '<div class="empty-state">No study notes uploaded in this subject yet. Click "Share notes" to upload one.</div>'}</div>`;
+  return `<div class="page-content"><div class="page-heading"><div><div class="eyebrow">Knowledge, passed along</div><h1>Shared notes</h1><p>Upload real study PDFs and notes so classmates can download them anytime.</p></div><button class="primary-button" data-action="upload-note"><span>＋</span> Share notes</button></div><div class="note-toolbar"><div class="note-categories">${["All notes", "Computer Science", "Biology", "Mathematics"].map((item) => `<button class="category-chip ${category === item ? "active" : ""}" data-category="${item}">${item}</button>`).join("")}</div></div>${visible.length ? `<div class="notes-grid">${visible.map((note) => `<article class="note-card" data-note-url="${escapeHtml(note.fileUrl || "")}" data-note-name="${escapeHtml(note.fileName || note.title)}" tabindex="0"><span class="note-type">${escapeHtml(note.type)} · ${escapeHtml(note.category)}</span><h2>${escapeHtml(note.title)}</h2><p>${escapeHtml(note.text)}</p><div class="note-meta"><span class="avatar ${escapeHtml(note.color)}">${escapeHtml(note.initials)}</span><strong>${escapeHtml(note.author)}</strong><span>${escapeHtml(note.date)} · ${escapeHtml(note.size)}${note.fileUrl ? " · ↓" : ""}</span><button type="button" class="card-action danger-link" data-action="delete-note" data-note-id="${escapeHtml(note.id)}">Delete</button></div></article>`).join("")}</div>` : '<div class="empty-state">No study notes uploaded in this subject yet. Click "Share notes" to upload one.</div>'}</div>`;
 }
 
 function fileKind(file) {
@@ -365,7 +366,7 @@ function renderTransferCard(transfer) {
     <div class="transfer-card-head"><span class="transfer-peer">${avatar({ initials: transfer.initials, color: transfer.color })}<span><strong>${escapeHtml(transfer.name)}</strong><small>${escapeHtml(statusLabel)} · ${escapeHtml(transfer.time)}</small></span></span><span class="transfer-state ${escapeHtml(transfer.status)}">${isWaitingIncoming ? "INCOMING" : escapeHtml(transfer.status.toUpperCase())}</span></div>
     <div class="transfer-files">${transfer.files.map(transferFileMarkup).join("")}</div>
     <div class="transfer-card-foot"><span>${transfer.files.length} file${transfer.files.length === 1 ? "" : "s"} · ${formatFileSize(totalSize)}</span>
-    ${isWaitingIncoming ? `<span class="transfer-actions"><button class="secondary-button" data-transfer-action="decline" data-transfer-id="${escapeHtml(transfer.id)}">Decline</button><button class="primary-button" data-transfer-action="accept" data-transfer-id="${escapeHtml(transfer.id)}">Accept files</button></span>` : `<span class="transfer-finished">${transfer.status === "declined" ? "Not accepted" : transfer.status === "waiting" ? "Pending" : "✓ Ready"}</span>`}</div>
+    ${isWaitingIncoming ? `<span class="transfer-actions"><button class="secondary-button" data-transfer-action="decline" data-transfer-id="${escapeHtml(transfer.id)}">Decline</button><button class="primary-button" data-transfer-action="accept" data-transfer-id="${escapeHtml(transfer.id)}">Accept files</button><button class="card-action danger-link" data-action="delete-transfer" data-transfer-id="${escapeHtml(transfer.id)}">Delete</button></span>` : `<span class="transfer-actions"><span class="transfer-finished">${transfer.status === "declined" ? "Not accepted" : transfer.status === "waiting" ? "Pending" : "✓ Ready"}</span><button class="card-action danger-link" data-action="delete-transfer" data-transfer-id="${escapeHtml(transfer.id)}">Delete</button></span>`}</div>
   </article>`;
 }
 
@@ -871,6 +872,68 @@ document.addEventListener("click", async (event) => {
         activePerson = null;
         await refreshFromServer(true);
         showToast(`Left "${conv.name}"`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  }
+  else if (action === "delete-chat" && activePerson) {
+    const conv = people.find((item) => item.id === activePerson);
+    const label = conv?.id === "campus-broadcast" ? `Clear all messages in "${conv.name}"?` : `Delete chat "${conv?.name || "this conversation"}"?`;
+    if (confirm(label)) {
+      try {
+        await apiRequest(`/api/conversations/${encodeURIComponent(activePerson)}`, { method: "DELETE" });
+        if (conv?.id !== "campus-broadcast") activePerson = null;
+        await refreshFromServer(true);
+        showToast(conv?.id === "campus-broadcast" ? "Chat cleared" : "Chat deleted");
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  }
+  else if (action === "delete-message") {
+    const msgId = event.target.closest("[data-action]").dataset.messageId;
+    if (msgId && confirm("Delete this message?")) {
+      try {
+        await apiRequest(`/api/messages/${encodeURIComponent(msgId)}`, { method: "DELETE" });
+        await refreshFromServer(true);
+        showToast("Message deleted");
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  }
+  else if (action === "delete-announcement") {
+    const annId = event.target.closest("[data-action]").dataset.announcementId;
+    if (annId && confirm("Delete this announcement?")) {
+      try {
+        await apiRequest(`/api/announcements/${encodeURIComponent(annId)}`, { method: "DELETE" });
+        await refreshFromServer(true);
+        showToast("Announcement deleted");
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  }
+  else if (action === "delete-note") {
+    const noteId = event.target.closest("[data-action]").dataset.noteId;
+    if (noteId && confirm("Delete this study note?")) {
+      try {
+        await apiRequest(`/api/notes/${encodeURIComponent(noteId)}`, { method: "DELETE" });
+        await refreshFromServer(true);
+        showToast("Study note deleted");
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+  }
+  else if (action === "delete-transfer") {
+    const transferId = event.target.closest("[data-action]").dataset.transferId;
+    if (transferId && confirm("Delete this shared file record?")) {
+      try {
+        await apiRequest(`/api/transfers/${encodeURIComponent(transferId)}`, { method: "DELETE" });
+        await refreshFromServer(true);
+        showToast("Shared file entry deleted");
       } catch (err) {
         showToast(err.message);
       }

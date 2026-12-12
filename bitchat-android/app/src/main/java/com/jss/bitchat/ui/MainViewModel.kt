@@ -320,6 +320,43 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun deleteConversation(conversationId: String) {
+        viewModelScope.launch {
+            val result = repository.deleteConversation(conversationId)
+            emitResult(result)
+            if (result is ActionResult.Success &&
+                _activeConversationId.value == conversationId &&
+                conversationId != com.jss.bitchat.data.local.db.BitChatInitialData.CAMPUS_BROADCAST_ID
+            ) {
+                _activeConversationId.value = null
+            }
+        }
+    }
+
+    fun deleteMessage(messageId: Long) {
+        viewModelScope.launch {
+            emitResult(repository.deleteMessage(messageId))
+        }
+    }
+
+    fun deleteAnnouncement(id: Long) {
+        viewModelScope.launch {
+            emitResult(repository.deleteAnnouncement(id))
+        }
+    }
+
+    fun deleteNote(id: Long) {
+        viewModelScope.launch {
+            emitResult(repository.deleteNote(id))
+        }
+    }
+
+    fun deleteFileTransfer(transferId: String) {
+        viewModelScope.launch {
+            emitResult(repository.deleteFileTransfer(transferId))
+        }
+    }
+
     fun updateSelfProfile(fullName: String, roleLabel: String, campus: String) {
         viewModelScope.launch {
             emitResult(repository.updateSelfProfile(fullName, roleLabel, campus))

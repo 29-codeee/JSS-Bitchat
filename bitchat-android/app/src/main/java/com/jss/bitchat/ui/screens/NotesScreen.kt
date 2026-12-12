@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -32,6 +34,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -47,11 +50,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.jss.bitchat.data.local.db.SharedNoteEntity
 import com.jss.bitchat.ui.components.CampusAvatar
 import com.jss.bitchat.ui.components.EmptyStateBox
 import com.jss.bitchat.ui.theme.CampusBorder
+import com.jss.bitchat.ui.theme.CampusErrorText
 import com.jss.bitchat.ui.theme.CampusGreen
 import com.jss.bitchat.ui.theme.CampusGreenHighlight
 import com.jss.bitchat.ui.theme.CampusGreenSoft
@@ -66,10 +71,12 @@ fun NotesScreen(
     notes: List<SharedNoteEntity>,
     incomingProgress: Map<String, Pair<Int, Int>> = emptyMap(),
     onShareNote: (category: String, title: String, description: String, fileUri: Uri?) -> Unit,
+    onDeleteNote: (Long) -> Unit = {},
     onNoteClicked: (SharedNoteEntity) -> Unit
 ) {
     var selectedCategory by remember { mutableStateOf("All notes") }
     var showCreateDialog by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<SharedNoteEntity?>(null) }
 
     val visibleNotes = remember(notes, selectedCategory) {
         if (selectedCategory == "All notes") notes else notes.filter { it.category == selectedCategory }
@@ -136,7 +143,8 @@ fun NotesScreen(
                     NoteCard(
                         note = note,
                         chunkProgress = incomingProgress[note.remoteId],
-                        onClick = { onNoteClicked(note) }
+                        onClick = { onNoteClicked(note) },
+                        onDeleteClick = { pendingDelete = note }
                     )
                 }
             }
@@ -163,13 +171,45 @@ fun NotesScreen(
             }
         )
     }
+
+    pendingDelete?.let { note ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = CampusSurface,
+            title = { Text("Delete study note?", color = CampusInk) },
+            text = {
+                Text(
+                    text = "Delete \"${note.title}\" and any downloaded offline file from this device?",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CampusMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteNote(note.id)
+                        pendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CampusErrorText)
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel", color = CampusMuted)
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun NoteCard(
     note: SharedNoteEntity,
     chunkProgress: Pair<Int, Int>? = null,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onDeleteClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -183,44 +223,59 @@ private fun NoteCard(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = "${note.noteType.uppercase()} · ${note.category.uppercase()}",
                 style = MaterialTheme.typography.labelSmall,
                 color = CampusGreen,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
-            if (note.availableOffline) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.OfflinePin,
-                        contentDescription = "Available offline",
-                        tint = CampusGreenHighlight,
-                        modifier = Modifier.height(14.dp)
-                    )
-                    Text(
-                        text = if (!note.localFilePath.isNullOrBlank()) "Offline · Open" else "Offline",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CampusGreenHighlight
-                    )
-                }
-            } else if (!note.fileName.isNullOrBlank()) {
-                val progressText = if (chunkProgress != null && chunkProgress.second > 0) {
-                    "Receiving BLE ${chunkProgress.first}/${chunkProgress.second} · Tap to retry"
-                } else {
-                    "Receiving BLE… Tap to retry"
-                }
+            IconButton(
+                onClick = onDeleteClick,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Delete note",
+                    tint = CampusErrorText,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        if (note.availableOffline) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.OfflinePin,
+                    contentDescription = "Available offline",
+                    tint = CampusGreenHighlight,
+                    modifier = Modifier.height(14.dp)
+                )
                 Text(
-                    text = progressText,
+                    text = if (!note.localFilePath.isNullOrBlank()) "Offline · Tap to open" else "Available offline",
                     style = MaterialTheme.typography.labelSmall,
                     color = CampusGreenHighlight
                 )
             }
+        } else if (!note.fileName.isNullOrBlank()) {
+            val progressText = if (chunkProgress != null && chunkProgress.second > 0) {
+                "Receiving BLE ${chunkProgress.first}/${chunkProgress.second} · Tap to retry"
+            } else {
+                "Receiving BLE… Tap to retry"
+            }
+            Text(
+                text = progressText,
+                style = MaterialTheme.typography.labelSmall,
+                color = CampusGreenHighlight
+            )
         }
 
         Text(

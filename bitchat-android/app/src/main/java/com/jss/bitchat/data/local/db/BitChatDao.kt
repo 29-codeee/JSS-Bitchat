@@ -116,6 +116,12 @@ interface BitChatDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>>
 
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
+    suspend fun getMessagesForConversation(conversationId: String): List<MessageEntity>
+
+    @Query("DELETE FROM messages WHERE id = :id")
+    suspend fun deleteMessageById(id: Long)
+
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getMessageById(id: Long): MessageEntity?
 
@@ -172,6 +178,12 @@ interface BitChatDao {
     @Query("SELECT * FROM announcements ORDER BY createdAt DESC LIMIT :limit")
     suspend fun getRecentAnnouncements(limit: Int = 20): List<AnnouncementEntity>
 
+    @Query("SELECT * FROM announcements WHERE id = :id LIMIT 1")
+    suspend fun getAnnouncementById(id: Long): AnnouncementEntity?
+
+    @Query("DELETE FROM announcements WHERE id = :id")
+    suspend fun deleteAnnouncementById(id: Long)
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAnnouncement(announcement: AnnouncementEntity): Long
 
@@ -203,6 +215,12 @@ interface BitChatDao {
         """
     )
     suspend fun updateNoteLocalFile(remoteId: String, localFilePath: String, availableOffline: Boolean)
+
+    @Query("SELECT * FROM shared_notes WHERE id = :id LIMIT 1")
+    suspend fun getNoteById(id: Long): SharedNoteEntity?
+
+    @Query("DELETE FROM shared_notes WHERE id = :id")
+    suspend fun deleteNoteById(id: Long)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertNote(note: SharedNoteEntity): Long
@@ -243,6 +261,9 @@ interface BitChatDao {
         displayTime: String,
         localFilePath: String? = null
     )
+
+    @Query("DELETE FROM file_transfers WHERE id = :transferId")
+    suspend fun deleteTransferById(transferId: String)
 
     @Query("DELETE FROM file_transfers WHERE status NOT IN ('waiting', 'sending')")
     suspend fun clearCompletedTransfers()

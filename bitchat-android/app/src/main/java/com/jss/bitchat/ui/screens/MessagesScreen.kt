@@ -3,9 +3,11 @@ package com.jss.bitchat.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Groups
@@ -104,12 +107,14 @@ fun ConversationListScreen(
     onSelectConversation: (String) -> Unit,
     onStartPeerChat: (String) -> Unit,
     onCreateGroup: (String, List<String>) -> Unit,
+    onDeleteConversation: (String) -> Unit = {},
     onGoToMesh: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var activeFilter by remember { mutableStateOf(ConversationFilter.ALL) }
     var showFindPersonDialog by remember { mutableStateOf(false) }
     var showCreateGroupDialog by remember { mutableStateOf(false) }
+    var pendingDeleteConversation by remember { mutableStateOf<ConversationEntity?>(null) }
 
     val filtered = remember(conversations, searchQuery, activeFilter) {
         conversations.filter { conv ->
@@ -266,7 +271,8 @@ fun ConversationListScreen(
                         ConversationRow(
                             conversation = conv,
                             isBleLive = isBleLive,
-                            onClick = { onSelectConversation(conv.id) }
+                            onClick = { onSelectConversation(conv.id) },
+                            onDeleteClick = { pendingDeleteConversation = conv }
                         )
                         HorizontalDivider(
                             color = CampusBorder.copy(alpha = 0.5f),
@@ -328,6 +334,42 @@ fun ConversationListScreen(
             onGoToMesh = {
                 showCreateGroupDialog = false
                 onGoToMesh()
+            }
+        )
+    }
+
+    pendingDeleteConversation?.let { target ->
+        val isBroadcast = target.id == BitChatInitialData.CAMPUS_BROADCAST_ID
+        AlertDialog(
+            onDismissRequest = { pendingDeleteConversation = null },
+            containerColor = CampusSurface,
+            title = { Text(if (isBroadcast) "Clear broadcast chat?" else "Delete chat?", color = CampusInk) },
+            text = {
+                Text(
+                    text = if (isBroadcast) {
+                        "Remove all messages in \"${target.title}\" from this phone?"
+                    } else {
+                        "Delete \"${target.title}\" and all its messages from this phone?"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CampusMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteConversation(target.id)
+                        pendingDeleteConversation = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CampusErrorText)
+                ) {
+                    Text(if (isBroadcast) "Clear" else "Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteConversation = null }) {
+                    Text("Cancel", color = CampusMuted)
+                }
             }
         )
     }
@@ -611,13 +653,14 @@ private fun FindPersonDialog(
 private fun ConversationRow(
     conversation: ConversationEntity,
     isBleLive: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onDeleteClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -705,6 +748,18 @@ private fun ConversationRow(
                 }
             }
         }
+
+        IconButton(
+            onClick = onDeleteClick,
+            modifier = Modifier.size(34.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Delete,
+                contentDescription = "Delete chat",
+                tint = CampusErrorText,
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 
@@ -722,6 +777,8 @@ fun ChatThreadScreen(
     onRenameConversation: (String) -> Unit = {},
     onAddGroupMembers: (List<String>) -> Unit = {},
     onLeaveGroup: () -> Unit = {},
+    onDeleteConversation: () -> Unit = {},
+    onDeleteMessage: (Long) -> Unit = {},
     onRetryMessage: (Long) -> Unit = {},
     onStartVoiceCall: ((String) -> Unit)? = null
 ) {
@@ -729,6 +786,8 @@ fun ChatThreadScreen(
     var showDetailsDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showAddMembersDialog by remember { mutableStateOf(false) }
+    var showDeleteChatDialog by remember { mutableStateOf(false) }
+    var pendingDeleteMessage by remember { mutableStateOf<MessageEntity?>(null) }
     val listState = rememberLazyListState()
     val isCustomGroup = conversation.isGroup && conversation.id != BitChatInitialData.CAMPUS_BROADCAST_ID
     val groupMembers = remember(conversation.memberListJson) {
@@ -814,6 +873,13 @@ fun ChatThreadScreen(
                         )
                     }
                 }
+                IconButton(onClick = { showDeleteChatDialog = true }) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = if (conversation.id == BitChatInitialData.CAMPUS_BROADCAST_ID) "Clear chat" else "Delete chat",
+                        tint = CampusErrorText
+                    )
+                }
                 IconButton(onClick = { showDetailsDialog = true }) {
                     Icon(
                         if (isCustomGroup) Icons.Default.Groups else Icons.Default.Info,
@@ -870,7 +936,8 @@ fun ChatThreadScreen(
                     conversation = conversation,
                     groupMembers = groupMembers,
                     onOpenAttachment = onOpenAttachment,
-                    onRetryMessage = onRetryMessage
+                    onRetryMessage = onRetryMessage,
+                    onDeleteMessage = { pendingDeleteMessage = msg }
                 )
             }
         }
@@ -972,6 +1039,73 @@ fun ChatThreadScreen(
         )
     }
 
+    if (showDeleteChatDialog) {
+        val isBroadcast = conversation.id == BitChatInitialData.CAMPUS_BROADCAST_ID
+        AlertDialog(
+            onDismissRequest = { showDeleteChatDialog = false },
+            containerColor = CampusSurface,
+            title = { Text(if (isBroadcast) "Clear broadcast chat?" else "Delete chat?", color = CampusInk) },
+            text = {
+                Text(
+                    text = if (isBroadcast) {
+                        "Clear all messages in \"${conversation.title}\" from this device?"
+                    } else {
+                        "Delete \"${conversation.title}\" and all its messages from this device?"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CampusMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteChatDialog = false
+                        onDeleteConversation()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CampusErrorText)
+                ) {
+                    Text(if (isBroadcast) "Clear" else "Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteChatDialog = false }) {
+                    Text("Cancel", color = CampusMuted)
+                }
+            }
+        )
+    }
+
+    pendingDeleteMessage?.let { msgToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMessage = null },
+            containerColor = CampusSurface,
+            title = { Text("Delete message?", color = CampusInk) },
+            text = {
+                Text(
+                    text = "Remove this message from your device?",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CampusMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteMessage(msgToDelete.id)
+                        pendingDeleteMessage = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CampusErrorText)
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteMessage = null }) {
+                    Text("Cancel", color = CampusMuted)
+                }
+            }
+        )
+    }
+
     if (showRenameDialog) {
         var editedName by remember(conversation.title) { mutableStateOf(conversation.title) }
         AlertDialog(
@@ -1012,13 +1146,15 @@ fun ChatThreadScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageItemView(
     message: MessageEntity,
     conversation: ConversationEntity,
     groupMembers: List<GroupMemberItem>,
     onOpenAttachment: (String?) -> Unit,
-    onRetryMessage: (Long) -> Unit
+    onRetryMessage: (Long) -> Unit,
+    onDeleteMessage: () -> Unit = {}
 ) {
     when (message.entryType) {
         "day_divider" -> {
@@ -1122,6 +1258,10 @@ private fun MessageItemView(
                             .clip(bubbleShape)
                             .background(if (isMine) CampusGreenSoft else CampusSurfaceElevated)
                             .border(1.dp, CampusBorder, bubbleShape)
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = onDeleteMessage
+                            )
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {

@@ -178,6 +178,26 @@ export function createApp(repo) {
     })
   );
 
+  app.delete(
+    "/api/conversations/:id",
+    asyncHandler(async (req, res) => {
+      const result = await repo.deleteConversation(req.params.id);
+      if (!result) return res.status(404).json({ error: "Conversation not found" });
+      broadcastEvent("conversation_updated", { conversationId: req.params.id });
+      res.json(result);
+    })
+  );
+
+  app.delete(
+    "/api/messages/:id",
+    asyncHandler(async (req, res) => {
+      const result = await repo.deleteMessage(req.params.id);
+      if (!result) return res.status(404).json({ error: "Message not found" });
+      broadcastEvent("message_created", { conversationId: result.conversationId });
+      res.json(result);
+    })
+  );
+
   app.patch(
     "/api/conversations/:id/read",
     asyncHandler(async (req, res) => {
@@ -233,6 +253,16 @@ export function createApp(repo) {
     })
   );
 
+  app.delete(
+    "/api/announcements/:id",
+    asyncHandler(async (req, res) => {
+      const result = await repo.deleteAnnouncement(req.params.id);
+      if (!result) return res.status(404).json({ error: "Announcement not found" });
+      broadcastEvent("announcement_created", { id: req.params.id });
+      res.json(result);
+    })
+  );
+
   app.get(
     "/api/notes",
     asyncHandler(async (req, res) => {
@@ -264,6 +294,16 @@ export function createApp(repo) {
       });
       broadcastEvent("note_created", { id: note.id });
       res.status(201).json({ note });
+    })
+  );
+
+  app.delete(
+    "/api/notes/:id",
+    asyncHandler(async (req, res) => {
+      const result = await repo.deleteNote(req.params.id);
+      if (!result) return res.status(404).json({ error: "Note not found" });
+      broadcastEvent("note_created", { id: req.params.id });
+      res.json(result);
     })
   );
 
@@ -304,6 +344,16 @@ export function createApp(repo) {
     asyncHandler(async (req, res) => {
       const result = await repo.clearCompletedTransfers(resolveUserId(req));
       broadcastEvent("transfer_updated");
+      res.json(result);
+    })
+  );
+
+  app.delete(
+    "/api/transfers/:id",
+    asyncHandler(async (req, res) => {
+      const result = await repo.deleteTransfer(req.params.id);
+      if (!result) return res.status(404).json({ error: "Transfer not found" });
+      broadcastEvent("transfer_updated", { transferId: req.params.id });
       res.json(result);
     })
   );
