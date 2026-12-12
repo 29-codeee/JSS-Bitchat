@@ -30,6 +30,7 @@ sealed interface MeshUiState {
     ) : MeshUiState
 
     data class PermissionRequired(val missing: List<String>) : MeshUiState
+    data object BluetoothDisabled : MeshUiState
     data class Failed(val reason: String) : MeshUiState
 }
 

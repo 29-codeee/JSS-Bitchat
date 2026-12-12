@@ -1,6 +1,11 @@
 package com.jss.bitchat.service
 
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import com.jss.bitchat.core.bluetooth.BleMeshEngine
 import com.jss.bitchat.core.bluetooth.BlePermissions
 import com.jss.bitchat.core.identity.FixedLocalPeerIdentity
@@ -73,14 +78,62 @@ class MeshSessionController @Inject constructor(
 
     @Volatile
     private var engine: BleMeshEngine? = null
+    @Volatile
+    private var appInForeground: Boolean = true
+    @Volatile
+    private var highThroughputMode: Boolean = false
     private var linkJob: Job? = null
     private var routerEventJob: Job? = null
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (btState == BluetoothAdapter.STATE_OFF || btState == BluetoothAdapter.STATE_TURNING_OFF) {
+                scope.launch {
+                    mutex.withLock {
+                        if (engine != null || _state.value is MeshSessionState.Starting) {
+                            stopLocked()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    init {
+        runCatching {
+            context.registerReceiver(
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            )
+        }
+    }
+
+    fun isBluetoothEnabled(): Boolean {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        return try {
+            manager?.adapter?.isEnabled == true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
 
     suspend fun getOrCreateLocalPeerId(): PeerId = identityStore.getOrCreate()
 
     fun readyPeers(): Set<PeerId> = engine?.readyPeers().orEmpty()
 
     fun isRunning(): Boolean = _state.value is MeshSessionState.Running
+
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground = inForeground
+        engine?.setAppInForeground(inForeground)
+    }
+
+    fun setHighThroughputMode(enabled: Boolean) {
+        highThroughputMode = enabled
+        engine?.setHighThroughputMode(enabled)
+    }
 
     suspend fun sendMessage(
         destination: PeerId,
@@ -99,6 +152,15 @@ class MeshSessionController @Inject constructor(
         return current.sendBroadcast(payload, ttl)
     }
 
+    suspend fun sendControl(
+        destination: PeerId,
+        payload: ByteArray,
+        ttl: Int = ProtocolLimits.INITIAL_TTL
+    ): ByteArrayKey? {
+        val current = engine ?: return null
+        return current.sendControl(destination, payload, ttl)
+    }
+
     suspend fun start(): Boolean = mutex.withLock {
         if (engine != null) {
             true
@@ -114,6 +176,10 @@ class MeshSessionController @Inject constructor(
     private suspend fun startLocked(): Boolean {
         if (!BlePermissions.hasAllPermissions(context)) {
             _state.value = MeshSessionState.Failed("Missing BLE runtime permissions")
+            return false
+        }
+        if (!isBluetoothEnabled()) {
+            _state.value = MeshSessionState.Failed("Bluetooth is turned off. Turn on Bluetooth to start the mesh.")
             return false
         }
 
@@ -135,6 +201,8 @@ class MeshSessionController @Inject constructor(
             context = context.applicationContext,
             identity = FixedLocalPeerIdentity(peerId)
         )
+        newEngine.setAppInForeground(appInForeground)
+        newEngine.setHighThroughputMode(highThroughputMode)
 
         return try {
             val started = withContext(Dispatchers.Default) { newEngine.start() }

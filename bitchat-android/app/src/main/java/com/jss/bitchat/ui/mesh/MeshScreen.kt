@@ -114,6 +114,16 @@ fun MeshScreen(viewModel: MeshViewModel = hiltViewModel()) {
                     )
                 }
 
+                MeshUiState.BluetoothDisabled -> {
+                    StatusCard(
+                        title = "Bluetooth is turned off",
+                        body = "Turn on Bluetooth to discover nearby BitChat devices."
+                    )
+                    Button(onClick = { requestStart() }) {
+                        Text("Turn On Bluetooth")
+                    }
+                }
+
                 is MeshUiState.Failed -> {
                     StatusCard(
                         title = "Mesh could not start",

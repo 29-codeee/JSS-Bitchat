@@ -115,6 +115,24 @@ class BleGattClient(
         }
     }
 
+    @SuppressLint("MissingPermission")
+    fun requestHighPriority(): Boolean {
+        return try {
+            gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) == true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun requestBalancedPriority(): Boolean {
+        return try {
+            gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) == true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     /**
      * Enables TX and CONTROL notifications locally and writes both CCCDs.
      * TX carries server-to-client data; CONTROL can carry handshake/control.
@@ -135,7 +153,12 @@ class BleGattClient(
             return GattOpResult.Failure(-1, "Failed to enable local notifications")
         }
 
-        val txResult = writeCccd(tx, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        val txCccdValue = if ((tx.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
+            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+        } else {
+            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        }
+        val txResult = writeCccd(tx, txCccdValue)
         if (txResult !is GattOpResult.Success) return txResult
 
         val controlResult = writeCccd(control, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)

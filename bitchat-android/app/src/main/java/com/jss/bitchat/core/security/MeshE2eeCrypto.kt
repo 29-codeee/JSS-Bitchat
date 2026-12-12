@@ -109,6 +109,57 @@ object MeshE2eeCrypto {
         return cipher.doFinal(ciphertext)
     }
 
+    /**
+     * Binary AES-256-GCM encryption (no Base64/JSON overhead) for low-latency
+     * real-time BLE voice frames. Returns Pair(iv[12], ciphertextWithTag).
+     */
+    fun encryptRaw(
+        myPrivateKeyBase64: String,
+        recipientPublicKeyBase64: String,
+        senderPeerHex: String,
+        recipientPeerHex: String,
+        plaintext: ByteArray,
+        extraAad: ByteArray = ByteArray(0)
+    ): Pair<ByteArray, ByteArray> {
+        val aesKey = deriveSharedAesKey(
+            myPrivateKeyBase64 = myPrivateKeyBase64,
+            otherPublicKeyBase64 = recipientPublicKeyBase64,
+            peerAHex = senderPeerHex,
+            peerBHex = recipientPeerHex
+        )
+        val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+        val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(buildAad(senderPeerHex, recipientPeerHex))
+        if (extraAad.isNotEmpty()) cipher.updateAAD(extraAad)
+        return iv to cipher.doFinal(plaintext)
+    }
+
+    /**
+     * Binary AES-256-GCM decryption for real-time BLE voice frames.
+     */
+    fun decryptRaw(
+        myPrivateKeyBase64: String,
+        senderPublicKeyBase64: String,
+        senderPeerHex: String,
+        recipientPeerHex: String,
+        iv: ByteArray,
+        ciphertext: ByteArray,
+        extraAad: ByteArray = ByteArray(0)
+    ): ByteArray {
+        val aesKey = deriveSharedAesKey(
+            myPrivateKeyBase64 = myPrivateKeyBase64,
+            otherPublicKeyBase64 = senderPublicKeyBase64,
+            peerAHex = senderPeerHex,
+            peerBHex = recipientPeerHex
+        )
+        val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(buildAad(senderPeerHex, recipientPeerHex))
+        if (extraAad.isNotEmpty()) cipher.updateAAD(extraAad)
+        return cipher.doFinal(ciphertext)
+    }
+
     private fun deriveSharedAesKey(
         myPrivateKeyBase64: String,
         otherPublicKeyBase64: String,

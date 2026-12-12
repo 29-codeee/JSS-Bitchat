@@ -203,6 +203,40 @@ class MeshRouter(
     }
 
     /**
+     * Sends a low-latency, unacknowledged unicast CONTROL packet (e.g. real-time
+     * E2EE voice audio frames). Routed multi-hop with TTL and duplicate cache,
+     * with no end-to-end ACK or retry delay.
+     */
+    suspend fun sendControl(
+        destination: PeerId,
+        payload: ByteArray,
+        ttl: Int = ProtocolLimits.INITIAL_TTL
+    ): ByteArrayKey {
+        require(destination != PeerId.BROADCAST) {
+            "Use sendBroadcast for the reserved broadcast destination"
+        }
+
+        val messageId = idGenerator.generateId()
+        val packetId = idGenerator.generateId()
+
+        val packet = MeshPacket(
+            protocolVersion = ProtocolLimits.PROTOCOL_VERSION,
+            packetId = packetId,
+            messageId = messageId,
+            sourceId = localPeerId.toByteArray(),
+            destinationId = destination.toByteArray(),
+            packetType = PacketType.CONTROL,
+            ttl = ttl,
+            sequenceNumber = sequenceCounter.getAndIncrement(),
+            payload = payload
+        )
+
+        duplicateCache.insert(packetId.asKey())
+        floodPacket(packet, ingressPeer = null)
+        return messageId.asKey()
+    }
+
+    /**
      * Retries sending a previously originated message using a fresh packet ID.
      *
      * Manual retries reschedule the automatic retry chain so a caller cannot
@@ -426,11 +460,18 @@ class MeshRouter(
         val queuedPeers = mutableSetOf<PeerId>()
 
         for (peer in targets) {
+            // Real-time CONTROL frames (e.g. live voice) should not stall the queue
+            // with link-layer retries; drop stale voice frames if the link is busy.
+            val initialAttempts = if (packet.packetType == PacketType.CONTROL) {
+                linkSendMaxAttempts
+            } else {
+                1
+            }
             val entry = QueuedFrame(
                 frame = encoded,
                 packetId = packetKey,
                 messageId = messageKey,
-                attempts = 1
+                attempts = initialAttempts
             )
             if (forwardingQueue.enqueue(peer, entry)) {
                 queuedPeers.add(peer)

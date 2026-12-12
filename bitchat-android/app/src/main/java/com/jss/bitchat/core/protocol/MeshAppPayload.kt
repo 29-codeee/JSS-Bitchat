@@ -25,7 +25,8 @@ sealed interface MeshAppPayload {
         val avatarColor: String,
         val roleLabel: String,
         val campus: String,
-        val publicKeyBase64: String? = null
+        val publicKeyBase64: String? = null,
+        val isReply: Boolean = false
     ) : MeshAppPayload
 
     /**
@@ -54,7 +55,10 @@ sealed interface MeshAppPayload {
         val attachmentName: String? = null,
         val attachmentBadge: String? = null,
         val attachmentSizeLabel: String? = null,
-        val sentAtEpochMs: Long
+        val sentAtEpochMs: Long,
+        val attachmentTransferId: String? = null,
+        val attachmentMimeType: String? = null,
+        val attachmentTotalChunks: Int = 0
     ) : MeshAppPayload
 
     @Serializable
@@ -85,7 +89,8 @@ sealed interface MeshAppPayload {
         val mimeType: String? = null,
         val sizeBytes: Long = 0L,
         val sizeLabel: String,
-        val createdAtEpochMs: Long
+        val createdAtEpochMs: Long,
+        val totalChunks: Int = 0
     ) : MeshAppPayload
 
     @Serializable
@@ -117,14 +122,32 @@ sealed interface MeshAppPayload {
         val totalChunks: Int,
         val dataBase64: String
     ) : MeshAppPayload
+
+    /**
+     * End-to-end encrypted call control signaling (offer, ringing, accept,
+     * decline, end, busy) sent reliably over the BLE mesh.
+     */
+    @Serializable
+    @SerialName("call_signal")
+    data class CallSignal(
+        val callId: String,
+        val action: String, // "offer", "ringing", "accept", "decline", "end", "busy"
+        val callerName: String,
+        val callerInitials: String,
+        val callerColor: String,
+        val sentAtEpochMs: Long
+    ) : MeshAppPayload
 }
 
 object MeshAppPayloadCodec {
     /**
-     * Raw bytes per file chunk. 2048 raw bytes expands to ~2732 Base64 bytes,
-     * leaving ample headroom for JSON framing inside the 4020-byte packet limit.
+     * Raw bytes per file chunk. 1536 raw bytes expands to 2048 Base64 bytes;
+     * after wrapping in [MeshAppPayload.FileChunk] JSON (~2170 bytes), encrypting
+     * with AES-256-GCM (+16 bytes), and Base64-encoding inside
+     * [MeshAppPayload.EncryptedEnvelope], the full wire payload is ~3135 bytes —
+     * safely below [ProtocolLimits.DEFAULT_MAX_PAYLOAD_SIZE_BYTES] (4020 bytes).
      */
-    const val MAX_RAW_CHUNK_BYTES: Int = 2048
+    const val MAX_RAW_CHUNK_BYTES: Int = 1536
 
     private val json = Json {
         ignoreUnknownKeys = true

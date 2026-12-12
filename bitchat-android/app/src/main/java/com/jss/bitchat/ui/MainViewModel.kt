@@ -1,8 +1,12 @@
 package com.jss.bitchat.ui
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -10,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.jss.bitchat.core.bluetooth.BlePermissions
+import com.jss.bitchat.core.voice.VoiceCallState
 import com.jss.bitchat.data.local.db.AnnouncementEntity
 import com.jss.bitchat.data.local.db.ConversationEntity
 import com.jss.bitchat.data.local.db.FileTransferEntity
@@ -62,6 +67,33 @@ class MainViewModel @Inject constructor(
     private val _meshUiState = MutableStateFlow<MeshUiState>(MeshUiState.Stopped)
     val meshUiState: StateFlow<MeshUiState> = _meshUiState.asStateFlow()
 
+    private val _isBluetoothEnabled = MutableStateFlow(queryBluetoothEnabled())
+    val isBluetoothEnabled: StateFlow<Boolean> = _isBluetoothEnabled.asStateFlow()
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_ON -> {
+                    _isBluetoothEnabled.value = true
+                    if (BlePermissions.missingPermissions(context).isEmpty() &&
+                        _meshUiState.value !is MeshUiState.Running &&
+                        _meshUiState.value !is MeshUiState.Starting
+                    ) {
+                        startMesh()
+                    }
+                }
+
+                BluetoothAdapter.STATE_OFF,
+                BluetoothAdapter.STATE_TURNING_OFF -> {
+                    _isBluetoothEnabled.value = false
+                    context.stopService(Intent(context, MeshForegroundService::class.java))
+                    _meshUiState.value = MeshUiState.BluetoothDisabled
+                }
+            }
+        }
+    }
+
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toasts = _toasts.asSharedFlow()
 
@@ -86,6 +118,7 @@ class MainViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val meshActivity: StateFlow<List<MeshActivityItem>> = repository.meshActivity
+    val voiceCallState: StateFlow<VoiceCallState> = repository.voiceCallState
 
     val activeMessages: StateFlow<List<MessageEntity>> = _activeConversationId
         .flatMapLatest { convId ->
@@ -94,19 +127,54 @@ class MainViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
+        runCatching {
+            context.registerReceiver(
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            )
+        }
         viewModelScope.launch {
             repository.meshSessionState.collect { sessionState ->
                 _meshUiState.value = when (sessionState) {
-                    MeshSessionState.Stopped -> MeshUiState.Stopped
+                    MeshSessionState.Stopped -> {
+                        if (!queryBluetoothEnabled()) MeshUiState.BluetoothDisabled else MeshUiState.Stopped
+                    }
                     MeshSessionState.Starting -> MeshUiState.Starting
                     is MeshSessionState.Running -> MeshUiState.Running(
                         localPeerId = sessionState.localPeerId,
                         readyPeers = sessionState.readyPeers
                     )
-                    is MeshSessionState.Failed -> MeshUiState.Failed(sessionState.reason)
+                    is MeshSessionState.Failed -> {
+                        if (!queryBluetoothEnabled()) MeshUiState.BluetoothDisabled else MeshUiState.Failed(sessionState.reason)
+                    }
                 }
             }
         }
+    }
+
+    override fun onCleared() {
+        runCatching { context.unregisterReceiver(bluetoothStateReceiver) }
+        super.onCleared()
+    }
+
+    private fun queryBluetoothEnabled(): Boolean {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        return try {
+            manager?.adapter?.isEnabled == true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    fun isBluetoothEnabledNow(): Boolean {
+        val enabled = queryBluetoothEnabled()
+        _isBluetoothEnabled.value = enabled
+        return enabled
+    }
+
+    fun onBluetoothDisabled() {
+        _isBluetoothEnabled.value = false
+        _meshUiState.value = MeshUiState.BluetoothDisabled
     }
 
     private fun emitResult(result: ActionResult) {
@@ -208,6 +276,42 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun startVoiceCall(peerHexId: String) {
+        viewModelScope.launch {
+            emitResult(repository.startVoiceCall(peerHexId))
+        }
+    }
+
+    fun acceptIncomingCall() {
+        viewModelScope.launch {
+            emitResult(repository.acceptIncomingCall())
+        }
+    }
+
+    fun declineIncomingCall() {
+        viewModelScope.launch {
+            repository.declineIncomingCall()
+        }
+    }
+
+    fun endActiveCall() {
+        viewModelScope.launch {
+            repository.endActiveCall()
+        }
+    }
+
+    fun toggleCallMute() = repository.toggleCallMute()
+    fun toggleCallSpeaker() = repository.toggleCallSpeaker()
+    fun toggleCallPttMode() = repository.toggleCallPttMode()
+    fun setCallPttPressed(pressed: Boolean) = repository.setCallPttPressed(pressed)
+
     fun showToast(message: String) {
         _toasts.tryEmit(message)
     }
@@ -235,6 +339,10 @@ class MainViewModel @Inject constructor(
         val missing = BlePermissions.missingPermissions(context)
         if (missing.isNotEmpty()) {
             _meshUiState.value = MeshUiState.PermissionRequired(missing)
+            return
+        }
+        if (!isBluetoothEnabledNow()) {
+            _meshUiState.value = MeshUiState.BluetoothDisabled
             return
         }
 

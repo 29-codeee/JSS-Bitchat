@@ -57,6 +57,9 @@ class BleGattServer(
         var txSubscribed: Boolean = false
 
         @Volatile
+        var txIndicate: Boolean = false
+
+        @Volatile
         var controlSubscribed: Boolean = false
 
         @Volatile
@@ -128,10 +131,14 @@ class BleGattServer(
 
     fun mtuFor(address: String): Int = clients[address]?.mtu ?: BleLinkSession.DEFAULT_ATT_MTU
 
+    fun isTxSubscribed(address: String): Boolean = clients[address]?.txSubscribed == true
+
     /**
      * Sends one already-fragmented frame on TX and suspends until Android's
      * [BluetoothGattServerCallback.onNotificationSent] confirms the stack is
-     * ready for the next fragment.
+     * ready for the next fragment. Uses ATT Indications (`confirm = true`) when
+     * the remote Central subscribed with ENABLE_INDICATION_VALUE so every
+     * fragment is link-layer acknowledged.
      */
     @SuppressLint("MissingPermission")
     suspend fun sendTxSuspend(
@@ -143,9 +150,20 @@ class BleGattServer(
         val client = clients[address] ?: return false
         if (value.isEmpty()) return false
 
+        // Wait briefly in case CCCD subscription write is still finishing right after handshake
+        if (!client.txSubscribed) {
+            for (waitStep in 0 until 12) {
+                delay(50L)
+                if (client.txSubscribed) break
+            }
+            if (!client.txSubscribed) return false
+        }
+
         val characteristic = server.getService(BleUuids.SERVICE_UUID)
             ?.getCharacteristic(BleUuids.TX_CHARACTERISTIC_UUID)
             ?: return false
+
+        val confirm = client.txIndicate
 
         for (attempt in 0 until 3) {
             val deferred = CompletableDeferred<Int>()
@@ -156,14 +174,14 @@ class BleGattServer(
                     server.notifyCharacteristicChanged(
                         client.device,
                         characteristic,
-                        false,
+                        confirm,
                         value
                     ) == BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
                     characteristic.value = value
                     @Suppress("DEPRECATION")
-                    server.notifyCharacteristicChanged(client.device, characteristic, false)
+                    server.notifyCharacteristicChanged(client.device, characteristic, confirm)
                 }
             } catch (_: SecurityException) {
                 false
@@ -174,7 +192,7 @@ class BleGattServer(
                     client.pendingNotification = null
                 }
                 if (attempt < 2) {
-                    delay(50L * (attempt + 1))
+                    delay(60L * (attempt + 1))
                     continue
                 }
                 return false
@@ -184,9 +202,15 @@ class BleGattServer(
             if (client.pendingNotification === deferred) {
                 client.pendingNotification = null
             }
-            if (status == BluetoothGatt.GATT_SUCCESS) return true
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                if (!confirm) {
+                    // Pace unconfirmed notifications slightly so receiver buffers don't drop fragments
+                    delay(20L)
+                }
+                return true
+            }
             if (attempt < 2) {
-                delay(50L * (attempt + 1))
+                delay(60L * (attempt + 1))
             }
         }
         return false
@@ -267,7 +291,8 @@ class BleGattServer(
 
         val tx = BluetoothGattCharacteristic(
             BleUuids.TX_CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+                BluetoothGattCharacteristic.PROPERTY_INDICATE,
             BluetoothGattCharacteristic.PERMISSION_READ
         )
         tx.addDescriptor(cccd())
@@ -318,7 +343,7 @@ class BleGattServer(
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
             val address = device.address ?: return
-            val client = clients[address] ?: return
+            val client = clients.computeIfAbsent(address) { ClientState(device) }
             client.mtu = mtu
             listener.onMtuChanged(address, mtu)
         }
@@ -374,6 +399,7 @@ class BleGattServer(
                         val impliedMtu = value.size + BleLinkSession.ATT_OVERHEAD_BYTES
                         if (impliedMtu > client.mtu) {
                             client.mtu = impliedMtu
+                            listener.onMtuChanged(address, impliedMtu)
                         }
                         when (characteristic.uuid) {
                             BleUuids.RX_CHARACTERISTIC_UUID -> {
@@ -456,7 +482,11 @@ class BleGattServer(
 
                 if (client != null && (enabled || disabled)) {
                     when (descriptor.characteristic.uuid) {
-                        BleUuids.TX_CHARACTERISTIC_UUID -> client.txSubscribed = enabled
+                        BleUuids.TX_CHARACTERISTIC_UUID -> {
+                            client.txSubscribed = enabled
+                            client.txIndicate = enabled &&
+                                value.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE)
+                        }
                         BleUuids.CONTROL_CHARACTERISTIC_UUID -> client.controlSubscribed = enabled
                         else -> status = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
                     }

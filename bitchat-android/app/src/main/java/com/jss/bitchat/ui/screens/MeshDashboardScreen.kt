@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,6 +67,7 @@ import com.jss.bitchat.ui.theme.CampusSurfaceElevated
 @Composable
 fun MeshDashboardScreen(
     meshState: MeshUiState,
+    isBluetoothEnabled: Boolean,
     selfProfile: PeerEntity?,
     peers: List<PeerEntity>,
     meshActivity: List<MeshActivityItem>,
@@ -75,6 +77,7 @@ fun MeshDashboardScreen(
     onStopMesh: () -> Unit,
     onPermissionDenied: (List<String>) -> Unit,
     onOpenPeerChat: (String) -> Unit,
+    onCallPeer: (String) -> Unit,
     onUpdateProfile: (fullName: String, roleLabel: String, campus: String) -> Unit
 ) {
     val context = LocalContext.current
@@ -260,6 +263,34 @@ fun MeshDashboardScreen(
                         }
                     }
 
+                    MeshUiState.BluetoothDisabled -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(CampusErrorBg)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = "Bluetooth is turned off",
+                                fontWeight = FontWeight.Bold,
+                                color = CampusErrorText
+                            )
+                            Text(
+                                text = "Switch on Bluetooth to discover nearby phones, chat offline, and relay multi-hop messages.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CampusErrorText
+                            )
+                        }
+                        Button(
+                            onClick = { requestStart() },
+                            colors = ButtonDefaults.buttonColors(containerColor = CampusGreen),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Turn On Bluetooth")
+                        }
+                    }
+
                     is MeshUiState.Failed -> {
                         Column(
                             modifier = Modifier
@@ -343,6 +374,13 @@ fun MeshDashboardScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = CampusMuted
+                            )
+                        }
+                        IconButton(onClick = { onCallPeer(peerId.value) }) {
+                            Icon(
+                                imageVector = Icons.Default.Call,
+                                contentDescription = "Call over Bluetooth",
+                                tint = CampusGreen
                             )
                         }
                         Button(

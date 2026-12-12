@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
@@ -453,7 +454,8 @@ fun ChatThreadScreen(
     onSendMessage: (String, Uri?) -> Unit,
     onOpenAttachment: (String?) -> Unit = {},
     onRenameConversation: (String) -> Unit = {},
-    onRetryMessage: (Long) -> Unit = {}
+    onRetryMessage: (Long) -> Unit = {},
+    onStartVoiceCall: ((String) -> Unit)? = null
 ) {
     var draftText by remember { mutableStateOf("") }
     var showDetailsDialog by remember { mutableStateOf(false) }
@@ -510,6 +512,15 @@ fun ChatThreadScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isBleLive) CampusGreenHighlight else CampusMuted
                     )
+                }
+                if (!conversation.isGroup && conversation.peerHexId != null && onStartVoiceCall != null) {
+                    IconButton(onClick = { onStartVoiceCall(conversation.peerHexId) }) {
+                        Icon(
+                            Icons.Default.Call,
+                            contentDescription = "Voice call over Bluetooth",
+                            tint = CampusGreen
+                        )
+                    }
                 }
                 if (!conversation.isGroup) {
                     IconButton(onClick = { showRenameDialog = true }) {

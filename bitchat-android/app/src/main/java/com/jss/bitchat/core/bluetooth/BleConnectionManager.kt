@@ -62,8 +62,13 @@ class BleConnectionManager(
     private val reconnectJobs = HashMap<String, Job>()
 
     private var scanJob: Job? = null
+    private var scanCycleJob: Job? = null
     private var advStateJob: Job? = null
     private var scanStateJob: Job? = null
+    @Volatile
+    private var appInForeground: Boolean = true
+    @Volatile
+    private var highThroughputMode: Boolean = false
     private var started = false
 
     private class Link(
@@ -90,8 +95,7 @@ class BleConnectionManager(
         }
 
         override fun onMtuChanged(address: String, mtu: Int) {
-            val link = synchronized(lock) { peripheralLinksByAddress[address] } ?: return
-            link.session.onMtuChanged(mtu)
+            ensurePeripheralLink(address).session.onMtuChanged(mtu)
         }
 
         override fun onRxFrame(address: String, value: ByteArray) {
@@ -187,25 +191,126 @@ class BleConnectionManager(
             }
         }
 
-        advertiser.startAdvertising(
-            advertiseMode = AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY,
-            txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
-        )
+        applyAdvertisingPowerProfile()
 
         scanJob = scope.launch {
             scanner.discoveredPeers.collect { peer ->
                 maybeConnect(peer)
             }
         }
-        val scanOk = scanner.startScanning(scanMode = ScanSettings.SCAN_MODE_LOW_LATENCY)
+        val initialScanMode = if (appInForeground) {
+            ScanSettings.SCAN_MODE_BALANCED
+        } else {
+            ScanSettings.SCAN_MODE_LOW_POWER
+        }
+        val scanOk = scanner.startScanning(scanMode = initialScanMode)
+        restartScanDutyCycle(alreadyScanningInitialWindow = scanOk)
 
         return serverReady || scanOk
+    }
+
+    /**
+     * Switches BLE advertising and scanning between foreground (responsive discovery)
+     * and background (low-power duty-cycled discovery) to avoid excessive battery drain.
+     * Existing GATT links stay active and receive messages/calls immediately in both modes.
+     */
+    fun setAppInForeground(inForeground: Boolean) {
+        if (appInForeground == inForeground) return
+        appInForeground = inForeground
+        if (!started) return
+        applyAdvertisingPowerProfile()
+        restartScanDutyCycle(alreadyScanningInitialWindow = false)
+    }
+
+    /**
+     * Requests high BLE connection priority (11-15 ms interval) during active voice
+     * calls or file transfers, and returns to balanced priority (~30-50 ms) during
+     * normal chat standby to preserve battery.
+     */
+    fun setHighThroughputMode(enabled: Boolean) {
+        if (highThroughputMode == enabled) return
+        highThroughputMode = enabled
+        if (!started) return
+        val clients = synchronized(lock) {
+            centralLinksByAddress.values.mapNotNull { it.client }
+        }
+        for (client in clients) {
+            if (enabled) client.requestHighPriority() else client.requestBalancedPriority()
+        }
+        restartScanDutyCycle(alreadyScanningInitialWindow = false)
+    }
+
+    private fun applyAdvertisingPowerProfile() {
+        advertiser.stopAdvertising()
+        if (appInForeground) {
+            advertiser.startAdvertising(
+                advertiseMode = AdvertiseSettings.ADVERTISE_MODE_BALANCED,
+                txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM
+            )
+        } else {
+            advertiser.startAdvertising(
+                advertiseMode = AdvertiseSettings.ADVERTISE_MODE_LOW_POWER,
+                txPowerLevel = AdvertiseSettings.ADVERTISE_TX_POWER_LOW
+            )
+        }
+    }
+
+    private fun restartScanDutyCycle(alreadyScanningInitialWindow: Boolean) {
+        scanCycleJob?.cancel()
+        scanCycleJob = scope.launch {
+            var skipFirstStart = alreadyScanningInitialWindow
+            while (started) {
+                val hasPeers = readyPeers().isNotEmpty()
+                // During active voice calls or file transfers with a peer connected,
+                // pause scanning so the radio isn't burning extra power or contending.
+                if (highThroughputMode && hasPeers) {
+                    scanner.stopScanning()
+                    skipFirstStart = false
+                    delay(10_000L)
+                    continue
+                }
+
+                val scanMode: Int
+                val scanOnMs: Long
+                val scanOffMs: Long
+                when {
+                    appInForeground && !hasPeers -> {
+                        scanMode = ScanSettings.SCAN_MODE_BALANCED
+                        scanOnMs = 10_000L
+                        scanOffMs = 8_000L
+                    }
+                    appInForeground && hasPeers -> {
+                        scanMode = ScanSettings.SCAN_MODE_LOW_POWER
+                        scanOnMs = 6_000L
+                        scanOffMs = 24_000L
+                    }
+                    else -> {
+                        // Background: low-power hardware-offloaded scan for 5s, sleep 35s
+                        scanMode = ScanSettings.SCAN_MODE_LOW_POWER
+                        scanOnMs = 5_000L
+                        scanOffMs = 35_000L
+                    }
+                }
+
+                if (!skipFirstStart) {
+                    scanner.startScanning(scanMode = scanMode)
+                }
+                skipFirstStart = false
+
+                delay(scanOnMs)
+                if (!started) break
+                scanner.stopScanning()
+                delay(scanOffMs)
+            }
+        }
     }
 
     fun stop() {
         if (!started) return
         started = false
 
+        scanCycleJob?.cancel()
+        scanCycleJob = null
         scanJob?.cancel()
         scanJob = null
         advStateJob?.cancel()
@@ -365,6 +470,7 @@ class BleConnectionManager(
             else -> maxOf(client.mtu, BleLinkSession.MIN_HANDSHAKE_MTU)
         }
         link.session.onMtuChanged(negotiatedMtu)
+        client.requestHighPriority()
         if (!isCurrentLink(link)) return
 
         val notifications = client.enableNotifications()
@@ -406,6 +512,9 @@ class BleConnectionManager(
             return
         }
         completeHandshake(link, remoteBytes)
+        if (!highThroughputMode) {
+            client.requestBalancedPriority()
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -444,12 +553,19 @@ class BleConnectionManager(
         synchronized(lock) {
             val existing = linksByPeer[peerId]
             if (existing != null && existing !== link) {
+                val existingUsable = isLinkTransmittable(existing)
+                val newUsable = isLinkTransmittable(link)
                 val preferredRole = if (localHandshake.peerId.value < peerId.value) {
                     BleLinkRole.CENTRAL
                 } else {
                     BleLinkRole.PERIPHERAL
                 }
                 when {
+                    newUsable && !existingUsable -> {
+                        replacedLink = existing
+                        linksByPeer[peerId] = link
+                    }
+                    existingUsable && !newUsable -> closeNewLink = true
                     existing.role == preferredRole -> closeNewLink = true
                     link.role == preferredRole -> {
                         replacedLink = existing
@@ -504,12 +620,46 @@ class BleConnectionManager(
     }
 
     suspend fun send(peerId: PeerId, frame: ByteArray): SendResult {
-        val link = synchronized(lock) { linksByPeer[peerId] }
+        val primary = synchronized(lock) { linksByPeer[peerId] }
             ?: return SendResult.Rejected("Peer $peerId is not READY")
-        if (!link.session.isReady) {
+        if (!primary.session.isReady) {
             return SendResult.Rejected("Peer $peerId is not READY")
         }
 
+        val primaryResult = sendOverLink(primary, peerId, frame)
+        if (primaryResult is SendResult.Accepted) {
+            return primaryResult
+        }
+
+        // Dual-role resilience: if the primary link failed (e.g. unsubscribed peripheral
+        // or stale handle) and we have an alternate READY link in the opposite role to
+        // this same peer, promote it and immediately retry before giving up.
+        val alternate = synchronized(lock) {
+            val candidate = (centralLinksByAddress.values + peripheralLinksByAddress.values)
+                .firstOrNull {
+                    it !== primary &&
+                        it.session.isReady &&
+                        it.session.remotePeerId == peerId &&
+                        isLinkTransmittable(it)
+                }
+            if (candidate != null) {
+                linksByPeer[peerId] = candidate
+            }
+            candidate
+        } ?: return primaryResult
+
+        return sendOverLink(alternate, peerId, frame)
+    }
+
+    private fun isLinkTransmittable(link: Link): Boolean {
+        if (!link.session.isReady) return false
+        return when (link.role) {
+            BleLinkRole.CENTRAL -> link.client?.isConnected == true
+            BleLinkRole.PERIPHERAL -> server.isTxSubscribed(link.address)
+        }
+    }
+
+    private suspend fun sendOverLink(link: Link, peerId: PeerId, frame: ByteArray): SendResult {
         return link.sendMutex.withLock {
             val safeAttPayloadBytes = minOf(
                 link.session.usableAttPayloadBytes(),
@@ -524,7 +674,7 @@ class BleConnectionManager(
                 return@withLock SendResult.Rejected(e.message ?: "Frame fragmentation failed")
             }
 
-            for (fragment in fragments) {
+            for ((index, fragment) in fragments.withIndex()) {
                 val result = when (link.role) {
                     BleLinkRole.CENTRAL -> {
                         link.client?.writeRx(fragment)
@@ -535,16 +685,12 @@ class BleConnectionManager(
                         if (server.sendTxSuspend(link.address, fragment)) {
                             GattOpResult.Success()
                         } else {
-                            GattOpResult.Failure(-1, "TX notification rejected")
+                            GattOpResult.Failure(-1, "TX indication/notification rejected")
                         }
                     }
                 }
 
                 if (result !is GattOpResult.Success) {
-                    // On fatal or out-of-sync GATT errors (status=1 invalid handle,
-                    // status=8/19/22/133 link error, status=257 GATT_FAILURE from
-                    // a restarted peer, or timeout), tear down the stale link so
-                    // reconnect rebuilds clean GATT handles and re-handshakes.
                     val isFatalLinkError = result is GattOpResult.Timeout ||
                         (result is GattOpResult.Failure && result.status in FATAL_GATT_STATUSES)
                     if (isFatalLinkError) {
@@ -553,6 +699,10 @@ class BleConnectionManager(
                     return@withLock SendResult.Rejected(
                         "Write to $peerId failed: ${describe(result)}"
                     )
+                }
+
+                if (link.role == BleLinkRole.CENTRAL && index < fragments.lastIndex) {
+                    delay(10L)
                 }
             }
 
@@ -704,7 +854,7 @@ class BleConnectionManager(
                 linksByPeer.remove(peerId)
                 // If the other role still has a READY link for this same peer, promote it.
                 val fallback = (centralLinksByAddress.values + peripheralLinksByAddress.values)
-                    .firstOrNull { it.session.isReady && it.session.remotePeerId == peerId }
+                    .firstOrNull { isLinkTransmittable(it) && it.session.remotePeerId == peerId }
                 if (fallback != null) {
                     linksByPeer[peerId] = fallback
                 }
@@ -755,7 +905,7 @@ class BleConnectionManager(
          * a single BLE 4.2 DLE packet across all OEMs (Samsung/Xiaomi/Vivo/Pixel)
          * and never triggers Prepared/Long Writes or GATT_INVALID_HANDLE errors.
          */
-        private const val MAX_SAFE_GATT_FRAGMENT_BYTES = 200
+        private const val MAX_SAFE_GATT_FRAGMENT_BYTES = 180
         private val FATAL_GATT_STATUSES = setOf(1, 8, 19, 22, 133, 257)
 
         /**

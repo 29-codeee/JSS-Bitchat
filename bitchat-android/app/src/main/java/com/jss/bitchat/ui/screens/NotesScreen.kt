@@ -198,11 +198,17 @@ private fun NoteCard(
                         modifier = Modifier.height(14.dp)
                     )
                     Text(
-                        text = "Offline",
+                        text = if (!note.localFilePath.isNullOrBlank()) "Offline · Open" else "Offline",
                         style = MaterialTheme.typography.labelSmall,
                         color = CampusGreenHighlight
                     )
                 }
+            } else if (!note.fileName.isNullOrBlank()) {
+                Text(
+                    text = "Receiving BLE…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CampusMuted
+                )
             }
         }
 

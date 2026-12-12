@@ -115,4 +115,89 @@ class MultiHopE2eeTest {
             network.stopAll()
         }
     }
+
+    @Test
+    fun `encrypted max FileChunk fits BLE limit across multi-hop`() = runBlocking {
+        val network = SimulatedNetwork()
+        val peerA = PeerId("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        val peerB = PeerId("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        val peerC = PeerId("cccccccccccccccccccccccccccccccc")
+
+        val keysA = MeshE2eeCrypto.generateKeyPair()
+        val keysB = MeshE2eeCrypto.generateKeyPair()
+        val keysC = MeshE2eeCrypto.generateKeyPair()
+
+        val nodeA = network.createNode(peerA)
+        val nodeB = network.createNode(peerB)
+        val nodeC = network.createNode(peerC)
+        network.startAll()
+
+        try {
+            network.createLink(peerA, peerB)
+            network.createLink(peerB, peerC)
+
+            // Full max-size raw chunk with large chunk indices
+            val rawChunk = ByteArray(MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES) { ((it * 31) and 0xFF).toByte() }
+            val chunkPayload = MeshAppPayload.FileChunk(
+                transferId = "out-12345678",
+                chunkIndex = 333,
+                totalChunks = 342,
+                dataBase64 = java.util.Base64.getEncoder().encodeToString(rawChunk)
+            )
+            val plainBytes = MeshAppPayloadCodec.encode(chunkPayload)
+            val box = MeshE2eeCrypto.encrypt(
+                myKeyPair = keysA,
+                recipientPublicKeyBase64 = keysC.publicKeyBase64,
+                senderPeerHex = peerA.value,
+                recipientPeerHex = peerC.value,
+                plaintext = plainBytes
+            )
+            val envelope = MeshAppPayload.EncryptedEnvelope(
+                senderPublicKeyBase64 = box.senderPublicKeyBase64,
+                ivBase64 = box.ivBase64,
+                ciphertextBase64 = box.ciphertextBase64
+            )
+            val wireBytes = MeshAppPayloadCodec.encode(envelope)
+
+            // Must comfortably fit within 4020-byte BLE packet payload limit
+            assertThat(wireBytes.size).isAtMost(com.jss.bitchat.core.protocol.ProtocolLimits.DEFAULT_MAX_PAYLOAD_SIZE_BYTES)
+
+            nodeA.router.sendMessage(peerC, wireBytes)
+            network.runUntilIdle()
+
+            // Middle relay B forwarded without delivering locally and cannot decrypt
+            assertThat(nodeB.recordedMeshEvents.filterIsInstance<MeshEvent.PacketRelayed>()).isNotEmpty()
+            assertThat(nodeB.recordedMeshEvents.filterIsInstance<MeshEvent.MessageDelivered>()).isEmpty()
+            try {
+                MeshE2eeCrypto.decrypt(
+                    myPrivateKeyBase64 = keysB.privateKeyBase64,
+                    senderPublicKeyBase64 = envelope.senderPublicKeyBase64,
+                    senderPeerHex = peerA.value,
+                    recipientPeerHex = peerC.value,
+                    ivBase64 = envelope.ivBase64,
+                    ciphertextBase64 = envelope.ciphertextBase64
+                )
+                fail("Middle relay B must never decrypt a private file chunk for C")
+            } catch (_: GeneralSecurityException) {
+                // Expected
+            }
+
+            // Destination C decrypts and recovers the exact binary chunk
+            val delivered = nodeC.recordedMeshEvents.filterIsInstance<MeshEvent.MessageDelivered>().single()
+            val rxEnv = MeshAppPayloadCodec.decode(delivered.packet.payload) as MeshAppPayload.EncryptedEnvelope
+            val decrypted = MeshE2eeCrypto.decrypt(
+                myPrivateKeyBase64 = keysC.privateKeyBase64,
+                senderPublicKeyBase64 = rxEnv.senderPublicKeyBase64,
+                senderPeerHex = peerA.value,
+                recipientPeerHex = peerC.value,
+                ivBase64 = rxEnv.ivBase64,
+                ciphertextBase64 = rxEnv.ciphertextBase64
+            )
+            val rxChunk = MeshAppPayloadCodec.decode(decrypted) as MeshAppPayload.FileChunk
+            assertThat(rxChunk).isEqualTo(chunkPayload)
+            assertThat(java.util.Base64.getDecoder().decode(rxChunk.dataBase64)).isEqualTo(rawChunk)
+        } finally {
+            network.stopAll()
+        }
+    }
 }

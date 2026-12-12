@@ -18,7 +18,9 @@ class MeshAppPayloadTest {
                 initials = "AM",
                 avatarColor = "avatar-me",
                 roleLabel = "Computer Science · Year 2",
-                campus = "JSS Campus"
+                campus = "JSS Campus",
+                publicKeyBase64 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+                isReply = true
             ),
             MeshAppPayload.Chat(
                 conversationId = "study",
@@ -28,7 +30,13 @@ class MeshAppPayloadTest {
                 senderInitials = "MI",
                 senderColor = "avatar-maya",
                 text = "Meet near the east library entrance at 12!",
-                sentAtEpochMs = 1_700_000_000_000L
+                attachmentName = "lab_sheet.pdf",
+                attachmentBadge = "PDF",
+                attachmentSizeLabel = "12 KB · Tap to open",
+                sentAtEpochMs = 1_700_000_000_000L,
+                attachmentTransferId = "att-12345678",
+                attachmentMimeType = "application/pdf",
+                attachmentTotalChunks = 8
             ),
             MeshAppPayload.Announcement(
                 remoteId = "ann-42",
@@ -53,7 +61,8 @@ class MeshAppPayloadTest {
                 mimeType = "application/pdf",
                 sizeBytes = 128_000L,
                 sizeLabel = "125 KB",
-                createdAtEpochMs = 1_700_000_000_000L
+                createdAtEpochMs = 1_700_000_000_000L,
+                totalChunks = 84
             ),
             MeshAppPayload.FileOffer(
                 transferId = "out-12345678",

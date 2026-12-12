@@ -2,9 +2,11 @@ package com.jss.bitchat.core.bluetooth
 
 import android.content.Context
 import com.jss.bitchat.core.identity.LocalPeerIdentity
+import com.jss.bitchat.core.mesh.AckManager
 import com.jss.bitchat.core.mesh.ByteArrayKey
 import com.jss.bitchat.core.mesh.MeshRouter
 import com.jss.bitchat.core.mesh.PeerId
+import com.jss.bitchat.core.mesh.RetryPolicy
 import com.jss.bitchat.core.protocol.ProtocolLimits
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +37,10 @@ class BleMeshEngine(
     val router: MeshRouter = MeshRouter(
         localPeerId = identity.peerId,
         transport = transport,
+        ackManager = AckManager(localPeerId = identity.peerId, maxRetries = 5),
+        retryPolicy = RetryPolicy(initialDelayMs = 2_500L, maxDelayMs = 15_000L),
+        linkSendMaxAttempts = 4,
+        linkSendBackoff = RetryPolicy(initialDelayMs = 300L, maxDelayMs = 2_500L),
         scope = scope
     )
 
@@ -61,6 +67,14 @@ class BleMeshEngine(
     }
 
     fun readyPeers(): Set<PeerId> = transport.connectedPeers()
+
+    fun setAppInForeground(inForeground: Boolean) {
+        connectionManager.setAppInForeground(inForeground)
+    }
+
+    fun setHighThroughputMode(enabled: Boolean) {
+        connectionManager.setHighThroughputMode(enabled)
+    }
 
     suspend fun sendMessage(
         destination: PeerId,
@@ -89,5 +103,13 @@ class BleMeshEngine(
 
     suspend fun sendBroadcastText(text: String): ByteArrayKey {
         return sendBroadcast(text.toByteArray(Charsets.UTF_8))
+    }
+
+    suspend fun sendControl(
+        destination: PeerId,
+        payload: ByteArray,
+        ttl: Int = ProtocolLimits.INITIAL_TTL
+    ): ByteArrayKey {
+        return router.sendControl(destination, payload, ttl)
     }
 }

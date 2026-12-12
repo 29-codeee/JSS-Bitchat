@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import com.jss.bitchat.core.mesh.LinkEvent
 import com.jss.bitchat.core.mesh.MeshEvent
@@ -14,6 +15,10 @@ import com.jss.bitchat.core.protocol.MeshAppPayloadCodec
 import com.jss.bitchat.core.protocol.ProtocolLimits
 import com.jss.bitchat.core.security.LocalKeyPairStore
 import com.jss.bitchat.core.security.MeshE2eeCrypto
+import com.jss.bitchat.core.voice.ActiveAudioCredentials
+import com.jss.bitchat.core.voice.BleVoiceCallManager
+import com.jss.bitchat.core.voice.VoiceCallState
+import com.jss.bitchat.core.voice.VoiceFrameCodec
 import com.jss.bitchat.data.local.db.AnnouncementEntity
 import com.jss.bitchat.data.local.db.BitChatDao
 import com.jss.bitchat.data.local.db.BitChatInitialData
@@ -49,6 +54,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.ceil
@@ -90,7 +96,8 @@ class BitChatRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val dao: BitChatDao,
     private val session: MeshSessionController,
-    private val keyPairStore: LocalKeyPairStore
+    private val keyPairStore: LocalKeyPairStore,
+    private val voiceCallManager: BleVoiceCallManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initMutex = Mutex()
@@ -105,23 +112,40 @@ class BitChatRepository @Inject constructor(
     private val _meshActivity = MutableStateFlow<List<MeshActivityItem>>(emptyList())
     val meshActivity: StateFlow<List<MeshActivityItem>> = _meshActivity.asStateFlow()
 
+    private sealed interface E2eeWrapResult {
+        data class Encrypted(val wireBytes: ByteArray) : E2eeWrapResult
+        data object MissingRecipientKey : E2eeWrapResult
+        data class Failed(val reason: String) : E2eeWrapResult
+    }
+
+    private sealed interface IncomingChunkTarget {
+        data class FileTransfer(val transferId: String) : IncomingChunkTarget
+        data class ChatAttachment(val messageId: Long, val sizeBytes: Long) : IncomingChunkTarget
+        data class SharedNoteFile(val remoteId: String) : IncomingChunkTarget
+    }
+
     private data class OutgoingPendingFile(
         val destination: PeerId,
         val fileName: String,
         val bytes: ByteArray
     )
 
-    private data class IncomingChunkBuffer(
-        val fileName: String,
-        val totalChunks: Int,
-        val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap()
+    private class IncomingChunkBuffer(
+        @Volatile var fileName: String? = null,
+        @Volatile var totalChunks: Int = 0,
+        @Volatile var target: IncomingChunkTarget? = null,
+        val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
+        val finalized: AtomicBoolean = AtomicBoolean(false)
     )
 
     private val outgoingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
     private val incomingBuffers = ConcurrentHashMap<String, IncomingChunkBuffer>()
     private val earlyAcks = ConcurrentHashMap.newKeySet<String>()
+    private val lastProfileReplyAt = ConcurrentHashMap<String, Long>()
+    private val syncedRemoteIdsByPeer = ConcurrentHashMap<String, MutableSet<String>>()
 
     val meshSessionState: StateFlow<MeshSessionState> = session.state
+    val voiceCallState: StateFlow<VoiceCallState> = voiceCallManager.callState
     val selfProfile: Flow<PeerEntity?> = dao.observeSelfUser()
     val peers: Flow<List<PeerEntity>> = dao.observePeers()
     val conversations: Flow<List<ConversationEntity>> = dao.observeConversations()
@@ -130,12 +154,29 @@ class BitChatRepository @Inject constructor(
     val transfers: Flow<List<FileTransferEntity>> = dao.observeTransfers()
 
     init {
+        voiceCallManager.bindTransport(
+            sendVoiceFrame = { destination, wireBytes ->
+                session.sendControl(destination, wireBytes)
+            },
+            onTimeout = { callId, peerHexId, wasIncoming ->
+                handleCallTimeout(callId, peerHexId, wasIncoming)
+            }
+        )
         scope.launch {
             ensureInitialized()
         }
         observeMeshLifecycle()
         observeLinkEvents()
         observeMeshEvents()
+        observeVoiceCallPowerMode()
+    }
+
+    private fun observeVoiceCallPowerMode() {
+        scope.launch {
+            voiceCallManager.callState.collect { call ->
+                session.setHighThroughputMode(call is VoiceCallState.Active)
+            }
+        }
     }
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
@@ -221,6 +262,21 @@ class BitChatRepository @Inject constructor(
             return ActionResult.Error("No active BLE peer connected yet")
         }
 
+        val attachmentFile = msg.attachmentLocalPath?.let { File(it) }?.takeIf { it.exists() && it.isFile }
+        val attachmentBytes = attachmentFile?.let { file ->
+            withContext(Dispatchers.IO) { runCatching { file.readBytes() }.getOrNull() }
+        }?.takeIf { it.size <= MAX_BLE_FILE_BYTES }
+        val attachmentTransferId = if (attachmentBytes != null && msg.attachmentName != null) {
+            "att-${UUID.randomUUID().toString().take(8)}"
+        } else {
+            null
+        }
+        val attachmentTotalChunks = if (attachmentBytes != null) {
+            computeChunkCount(attachmentBytes.size)
+        } else {
+            0
+        }
+
         val payload = MeshAppPayload.Chat(
             conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
             isGroup = conv.isGroup,
@@ -232,22 +288,48 @@ class BitChatRepository @Inject constructor(
             attachmentName = msg.attachmentName,
             attachmentBadge = msg.attachmentBadge,
             attachmentSizeLabel = msg.attachmentSizeLabel,
-            sentAtEpochMs = msg.createdAt
+            sentAtEpochMs = msg.createdAt,
+            attachmentTransferId = attachmentTransferId,
+            attachmentMimeType = attachmentFile?.let { inferMimeType(it.name, null) },
+            attachmentTotalChunks = attachmentTotalChunks
         )
 
+        val directTarget: PeerId?
         val msgKey = if (conv.isGroup) {
+            directTarget = null
             session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
         } else {
             val targetPeer = conv.peerHexId?.let { runCatching { PeerId(it) }.getOrNull() }
                 ?: return ActionResult.Error("Peer ID unavailable")
-            val (wireBytes, _) = wrapForDirectPeer(targetPeer, payload)
-            session.sendMessage(targetPeer, wireBytes)
+            directTarget = targetPeer
+            when (val wrapped = wrapForDirectPeer(targetPeer, payload)) {
+                is E2eeWrapResult.Encrypted -> session.sendMessage(targetPeer, wrapped.wireBytes)
+                E2eeWrapResult.MissingRecipientKey -> {
+                    sendOwnProfileTo(targetPeer)
+                    return ActionResult.Error("Syncing peer's encryption key — try again in a moment")
+                }
+                is E2eeWrapResult.Failed -> {
+                    return ActionResult.Error("Encryption failed: ${wrapped.reason}")
+                }
+            }
         } ?: return ActionResult.Error("BLE mesh is not running")
+
+        if (attachmentTransferId != null && attachmentBytes != null) {
+            scope.launch {
+                streamFileChunks(
+                    transferId = attachmentTransferId,
+                    bytes = attachmentBytes,
+                    destination = directTarget
+                )
+            }
+        }
 
         val keyHex = msgKey.toString()
         val status = if (earlyAcks.remove(keyHex)) "delivered" else "relayed"
         dao.updateMessagePacketAndStatus(msg.id, keyHex, status)
-        return ActionResult.Success("Resent over BLE mesh")
+        return ActionResult.Success(
+            if (conv.isGroup) "Resent over BLE mesh" else "Resent E2E encrypted over BLE mesh"
+        )
     }
 
     suspend fun markConversationRead(conversationId: String) {
@@ -315,9 +397,36 @@ class BitChatRepository @Inject constructor(
         val now = System.currentTimeMillis()
         val displayTime = formatShortTime(now)
 
-        val savedAttachmentPath = attachment?.let { persistLocalFile(it) }
+        val attachmentBytes = if (attachment != null) {
+            val bytes = readPickedFileBytes(attachment)
+                ?: return ActionResult.Error("Could not read ${attachment.name}")
+            if (bytes.size > MAX_BLE_FILE_BYTES) {
+                return ActionResult.Error(
+                    "Attachment exceeds ${formatFileSize(MAX_BLE_FILE_BYTES.toLong())} BLE transfer limit"
+                )
+            }
+            bytes
+        } else {
+            null
+        }
+        val savedAttachmentPath = if (attachment != null && attachmentBytes != null) {
+            saveRawBytesToFilesDir(attachment.name, attachmentBytes).absolutePath
+        } else {
+            null
+        }
+        val actualAttachmentSize = attachmentBytes?.size?.toLong() ?: attachment?.sizeBytes ?: 0L
         val attachmentBadge = attachment?.let { fileExtensionBadge(it.name) }
-        val attachmentSizeLabel = attachment?.let { "${formatFileSize(it.sizeBytes)} · Tap to open" }
+        val attachmentSizeLabel = attachment?.let { "${formatFileSize(actualAttachmentSize)} · Tap to open" }
+        val attachmentTransferId = if (attachmentBytes != null) {
+            "att-${UUID.randomUUID().toString().take(8)}"
+        } else {
+            null
+        }
+        val attachmentTotalChunks = if (attachmentBytes != null) {
+            computeChunkCount(attachmentBytes.size)
+        } else {
+            0
+        }
 
         val payload = MeshAppPayload.Chat(
             conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
@@ -330,10 +439,17 @@ class BitChatRepository @Inject constructor(
             attachmentName = attachment?.name,
             attachmentBadge = attachmentBadge,
             attachmentSizeLabel = attachmentSizeLabel,
-            sentAtEpochMs = now
+            sentAtEpochMs = now,
+            attachmentTransferId = attachmentTransferId,
+            attachmentMimeType = attachment?.mimeType,
+            attachmentTotalChunks = attachmentTotalChunks
         )
 
-        val encoded = MeshAppPayloadCodec.encode(payload)
+        val encoded = try {
+            MeshAppPayloadCodec.encode(payload)
+        } catch (e: IllegalArgumentException) {
+            return ActionResult.Error("Message is too long for a single BLE packet")
+        }
         var packetIdHex: String? = null
         var deliveryStatus = "queued"
         var feedback = "Queued offline — will send when BLE peers connect"
@@ -344,24 +460,65 @@ class BitChatRepository @Inject constructor(
                 if (connectedCount > 0) {
                     packetIdHex = session.sendBroadcast(encoded)?.toString()
                     deliveryStatus = "relayed"
-                    feedback = "Broadcast to $connectedCount BLE peer${if (connectedCount == 1) "" else "s"}"
+                    feedback = if (attachmentBytes != null) {
+                        "Broadcast message + file to $connectedCount BLE peer${if (connectedCount == 1) "" else "s"}"
+                    } else {
+                        "Broadcast to $connectedCount BLE peer${if (connectedCount == 1) "" else "s"}"
+                    }
                     recordActivity("Broadcast chat", "Sent to ${conv.title} ($connectedCount peer(s))")
+                    if (attachmentTransferId != null && attachmentBytes != null) {
+                        scope.launch {
+                            streamFileChunks(
+                                transferId = attachmentTransferId,
+                                bytes = attachmentBytes,
+                                destination = null
+                            )
+                        }
+                    }
                 }
             } else {
                 val targetPeer = conv.peerHexId?.let { runCatching { PeerId(it) }.getOrNull() }
                 if (targetPeer != null && targetPeer != PeerId.BROADCAST && connectedCount > 0) {
-                    val (wireBytes, isEncrypted) = wrapForDirectPeer(targetPeer, payload)
-                    packetIdHex = session.sendMessage(targetPeer, wireBytes)?.toString()
-                    deliveryStatus = "relayed"
-                    feedback = if (isEncrypted) {
-                        "Sent E2E encrypted over BLE mesh — awaiting ACK"
-                    } else {
-                        "Sent over BLE mesh — awaiting delivery ACK"
+                    when (val wrapped = wrapForDirectPeer(targetPeer, payload)) {
+                        is E2eeWrapResult.Encrypted -> {
+                            packetIdHex = session.sendMessage(targetPeer, wrapped.wireBytes)?.toString()
+                            deliveryStatus = "relayed"
+                            feedback = if (attachmentBytes != null) {
+                                "Sent E2E encrypted message + file over BLE mesh"
+                            } else {
+                                "Sent E2E encrypted over BLE mesh — awaiting ACK"
+                            }
+                            recordActivity(
+                                "E2EE BLE message sent",
+                                "To ${conv.title} (${targetPeer.value.take(8)}…)"
+                            )
+                            if (attachmentTransferId != null && attachmentBytes != null) {
+                                scope.launch {
+                                    streamFileChunks(
+                                        transferId = attachmentTransferId,
+                                        bytes = attachmentBytes,
+                                        destination = targetPeer
+                                    )
+                                }
+                            }
+                        }
+
+                        E2eeWrapResult.MissingRecipientKey -> {
+                            // Never fall back to plaintext on private multi-hop chats:
+                            // request the peer's public key and keep the message queued.
+                            sendOwnProfileTo(targetPeer)
+                            deliveryStatus = "queued"
+                            feedback = "Syncing ${conv.title}'s encryption key — queued & will send E2E encrypted"
+                            recordActivity(
+                                "E2EE key requested",
+                                "Queued message for ${conv.title} until key syncs"
+                            )
+                        }
+
+                        is E2eeWrapResult.Failed -> {
+                            return ActionResult.Error("Could not encrypt message: ${wrapped.reason}")
+                        }
                     }
-                    recordActivity(
-                        if (isEncrypted) "E2EE BLE message sent" else "BLE message sent",
-                        "To ${conv.title} (${targetPeer.value.take(8)}…)"
-                    )
                 }
             }
         }
@@ -446,7 +603,7 @@ class BitChatRepository @Inject constructor(
             recordActivity("Announcement broadcast", "\"$cleanTitle\" flooded to ${session.readyPeers().size} peer(s)")
             return ActionResult.Success("Broadcast across BLE mesh")
         }
-        return ActionResult.Success("Saved locally (start BLE Mesh to broadcast to nearby phones)")
+        return ActionResult.Success("Saved locally — will sync automatically when BLE peers connect")
     }
 
     suspend fun shareNote(
@@ -464,11 +621,29 @@ class BitChatRepository @Inject constructor(
         val self = dao.getSelfUser()
             ?: return ActionResult.Error("Complete your profile setup first")
 
+        val noteFileBytes = if (pickedFile != null) {
+            val bytes = readPickedFileBytes(pickedFile)
+                ?: return ActionResult.Error("Could not read ${pickedFile.name}")
+            if (bytes.size > MAX_BLE_FILE_BYTES) {
+                return ActionResult.Error(
+                    "Note attachment exceeds ${formatFileSize(MAX_BLE_FILE_BYTES.toLong())} BLE transfer limit"
+                )
+            }
+            bytes
+        } else {
+            null
+        }
+
         val now = System.currentTimeMillis()
         val remoteId = "note-${UUID.randomUUID()}"
-        val savedPath = pickedFile?.let { persistLocalFile(it) }
-        val sizeBytes = pickedFile?.sizeBytes ?: cleanDesc.toByteArray().size.toLong()
+        val savedPath = if (pickedFile != null && noteFileBytes != null) {
+            saveRawBytesToFilesDir(pickedFile.name, noteFileBytes).absolutePath
+        } else {
+            null
+        }
+        val sizeBytes = noteFileBytes?.size?.toLong() ?: cleanDesc.toByteArray().size.toLong()
         val sizeLabel = formatFileSize(sizeBytes)
+        val totalChunks = if (noteFileBytes != null) computeChunkCount(noteFileBytes.size) else 0
 
         dao.insertNote(
             SharedNoteEntity(
@@ -506,13 +681,29 @@ class BitChatRepository @Inject constructor(
                 mimeType = pickedFile?.mimeType,
                 sizeBytes = sizeBytes,
                 sizeLabel = sizeLabel,
-                createdAtEpochMs = now
+                createdAtEpochMs = now,
+                totalChunks = totalChunks
             )
             session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
-            recordActivity("Study note broadcast", "\"$cleanTitle\" shared to ${session.readyPeers().size} peer(s)")
-            return ActionResult.Success("Shared note broadcast across BLE mesh")
+            if (noteFileBytes != null && totalChunks > 0) {
+                scope.launch {
+                    streamFileChunks(
+                        transferId = remoteId,
+                        bytes = noteFileBytes,
+                        destination = null
+                    )
+                }
+            }
+            recordActivity(
+                "Study note broadcast",
+                "\"$cleanTitle\"${if (totalChunks > 0) " + file ($totalChunks chunks)" else ""} -> ${session.readyPeers().size} peer(s)"
+            )
+            return ActionResult.Success(
+                if (totalChunks > 0) "Shared note + file broadcast across BLE mesh"
+                else "Shared note broadcast across BLE mesh"
+            )
         }
-        return ActionResult.Success("Saved offline on device")
+        return ActionResult.Success("Saved locally — will sync automatically when BLE peers connect")
     }
 
     suspend fun sendFilesToPeer(peerId: String, files: List<PickedLocalFile>): ActionResult {
@@ -531,60 +722,94 @@ class BitChatRepository @Inject constructor(
             return ActionResult.Error("No active Bluetooth LE mesh peers connected right now")
         }
 
-        val firstFile = files.first()
-        val rawBytes = readPickedFileBytes(firstFile)
-            ?: return ActionResult.Error("Could not read ${firstFile.name}")
-
-        if (rawBytes.size > MAX_BLE_FILE_BYTES) {
+        if (peer.publicKeyBase64.isNullOrBlank()) {
+            sendOwnProfileTo(targetPeerId)
             return ActionResult.Error(
-                "File exceeds ${formatFileSize(MAX_BLE_FILE_BYTES.toLong())} BLE transfer limit"
+                "Syncing ${peer.fullName}'s encryption key first — try again in a moment"
             )
         }
 
-        val now = System.currentTimeMillis()
-        val transferId = "out-${UUID.randomUUID().toString().take(8)}"
-        val localCopyPath = saveRawBytesToFilesDir(firstFile.name, rawBytes).absolutePath
-        val fileItems = listOf(TransferFileItem(firstFile.name, rawBytes.size.toLong(), firstFile.mimeType))
+        var sentOffers = 0
+        val skippedNames = mutableListOf<String>()
 
-        dao.upsertTransfer(
-            FileTransferEntity(
-                id = transferId,
-                direction = "outgoing",
-                peerId = peer.id,
-                peerHexId = peer.peerHexId,
-                peerName = peer.fullName,
-                peerInitials = peer.initials,
-                peerColor = peer.avatarColor,
-                filesJson = json.encodeToString(fileItems),
-                status = "sending",
-                progress = 0,
-                localFilePath = localCopyPath,
-                displayTime = formatShortTime(now),
-                createdAt = now
+        for (file in files) {
+            val rawBytes = readPickedFileBytes(file)
+            if (rawBytes == null) {
+                skippedNames.add("${file.name} (unreadable)")
+                continue
+            }
+            if (rawBytes.size > MAX_BLE_FILE_BYTES) {
+                skippedNames.add("${file.name} (>${formatFileSize(MAX_BLE_FILE_BYTES.toLong())})")
+                continue
+            }
+
+            val now = System.currentTimeMillis()
+            val transferId = "out-${UUID.randomUUID().toString().take(8)}"
+            val localCopyPath = saveRawBytesToFilesDir(file.name, rawBytes).absolutePath
+            val fileItems = listOf(TransferFileItem(file.name, rawBytes.size.toLong(), file.mimeType))
+            val totalChunks = computeChunkCount(rawBytes.size)
+
+            val offer = MeshAppPayload.FileOffer(
+                transferId = transferId,
+                fileName = file.name,
+                mimeType = file.mimeType,
+                sizeBytes = rawBytes.size.toLong(),
+                totalChunks = totalChunks,
+                senderName = self.fullName,
+                senderInitials = self.initials,
+                senderColor = self.avatarColor,
+                createdAtEpochMs = now
             )
-        )
+            when (val wrapped = wrapForDirectPeer(targetPeerId, offer)) {
+                is E2eeWrapResult.Encrypted -> {
+                    dao.upsertTransfer(
+                        FileTransferEntity(
+                            id = transferId,
+                            direction = "outgoing",
+                            peerId = peer.id,
+                            peerHexId = peer.peerHexId,
+                            peerName = peer.fullName,
+                            peerInitials = peer.initials,
+                            peerColor = peer.avatarColor,
+                            filesJson = json.encodeToString(fileItems),
+                            status = "sending",
+                            progress = 0,
+                            localFilePath = localCopyPath,
+                            displayTime = formatShortTime(now),
+                            createdAt = now
+                        )
+                    )
+                    outgoingFiles[transferId] = OutgoingPendingFile(
+                        destination = targetPeerId,
+                        fileName = file.name,
+                        bytes = rawBytes
+                    )
+                    session.sendMessage(targetPeerId, wrapped.wireBytes)
+                    sentOffers++
+                    recordActivity("E2EE file offer sent", "${file.name} ($totalChunks chunks) -> ${peer.fullName}")
+                }
 
-        val totalChunks = max(1, ceil(rawBytes.size.toDouble() / MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES).toInt())
-        outgoingFiles[transferId] = OutgoingPendingFile(
-            destination = targetPeerId,
-            fileName = firstFile.name,
-            bytes = rawBytes
-        )
-        val offer = MeshAppPayload.FileOffer(
-            transferId = transferId,
-            fileName = firstFile.name,
-            mimeType = firstFile.mimeType,
-            sizeBytes = rawBytes.size.toLong(),
-            totalChunks = totalChunks,
-            senderName = self.fullName,
-            senderInitials = self.initials,
-            senderColor = self.avatarColor,
-            createdAtEpochMs = now
-        )
-        val (offerWire, _) = wrapForDirectPeer(targetPeerId, offer)
-        session.sendMessage(targetPeerId, offerWire)
-        recordActivity("File offer sent", "${firstFile.name} ($totalChunks chunks) -> ${peer.fullName}")
-        return ActionResult.Success("Offer sent to ${peer.fullName} — waiting for them to accept")
+                E2eeWrapResult.MissingRecipientKey -> {
+                    sendOwnProfileTo(targetPeerId)
+                    return ActionResult.Error("Syncing ${peer.fullName}'s encryption key — try again shortly")
+                }
+
+                is E2eeWrapResult.Failed -> {
+                    skippedNames.add("${file.name} (${wrapped.reason})")
+                }
+            }
+        }
+
+        if (sentOffers == 0) {
+            return ActionResult.Error("Could not send files: ${skippedNames.joinToString(", ")}")
+        }
+        val baseMsg = if (sentOffers == 1) {
+            "Encrypted offer sent to ${peer.fullName} — waiting for acceptance"
+        } else {
+            "$sentOffers encrypted file offers sent to ${peer.fullName}"
+        }
+        val fullMsg = if (skippedNames.isEmpty()) baseMsg else "$baseMsg (skipped: ${skippedNames.joinToString(", ")})"
+        return ActionResult.Success(fullMsg)
     }
 
     suspend fun respondToIncomingTransfer(transferId: String, accept: Boolean): ActionResult {
@@ -600,12 +825,22 @@ class BitChatRepository @Inject constructor(
         }
 
         val response = MeshAppPayload.FileResponse(transferId = transferId, accepted = accept)
-        val (responseWire, _) = wrapForDirectPeer(peerId, response)
-        session.sendMessage(peerId, responseWire)
+        when (val wrapped = wrapForDirectPeer(peerId, response)) {
+            is E2eeWrapResult.Encrypted -> {
+                session.sendMessage(peerId, wrapped.wireBytes)
+            }
+            E2eeWrapResult.MissingRecipientKey -> {
+                sendOwnProfileTo(peerId)
+                return ActionResult.Error("Syncing sender's encryption key — try again in a moment")
+            }
+            is E2eeWrapResult.Failed -> {
+                return ActionResult.Error("Could not encrypt response: ${wrapped.reason}")
+            }
+        }
         if (accept) {
             dao.updateTransferStatus(transferId, "sending", 5, formatShortTime(System.currentTimeMillis()))
-            recordActivity("Transfer accepted", "Receiving files from ${transfer.peerName}")
-            return ActionResult.Success("Accepted — receiving chunks over BLE…")
+            recordActivity("Transfer accepted", "Receiving encrypted files from ${transfer.peerName}")
+            return ActionResult.Success("Accepted — receiving encrypted chunks over BLE…")
         } else {
             incomingBuffers.remove(transferId)
             dao.updateTransferStatus(transferId, "declined", 0, formatShortTime(System.currentTimeMillis()))
@@ -616,6 +851,201 @@ class BitChatRepository @Inject constructor(
 
     suspend fun clearCompletedTransfers() {
         dao.clearCompletedTransfers()
+    }
+
+    // -------------------------------------------------------------------------
+    // Offline Bluetooth LE Voice Calling (E2E Encrypted)
+    // -------------------------------------------------------------------------
+
+    suspend fun startVoiceCall(peerHexId: String): ActionResult {
+        ensureInitialized()
+        val self = dao.getSelfUser() ?: return ActionResult.Error("Complete your profile setup first")
+        if (!session.isRunning()) {
+            return ActionResult.Error("Turn on Bluetooth and start the BLE Mesh first")
+        }
+        if (session.readyPeers().isEmpty()) {
+            return ActionResult.Error("No nearby Bluetooth LE peers connected")
+        }
+        if (voiceCallManager.isBusy()) {
+            return ActionResult.Error("A call is already in progress")
+        }
+
+        val normalized = peerHexId.lowercase(Locale.ROOT)
+        val targetPeer = runCatching { PeerId(normalized) }.getOrNull()
+            ?: return ActionResult.Error("Peer ID unavailable")
+        val peer = dao.getPeerByHexId(normalized)
+        val peerName = peer?.fullName ?: "Peer ${normalized.take(6).uppercase(Locale.ROOT)}"
+        val peerInitials = peer?.initials ?: normalized.take(2).uppercase(Locale.ROOT)
+        val peerColor = peer?.avatarColor ?: avatarColorForPeer(normalized)
+
+        val callId = "call-${UUID.randomUUID().toString().take(8)}"
+        val offer = MeshAppPayload.CallSignal(
+            callId = callId,
+            action = "offer",
+            callerName = self.fullName,
+            callerInitials = self.initials,
+            callerColor = self.avatarColor,
+            sentAtEpochMs = System.currentTimeMillis()
+        )
+        when (val wrapped = wrapForDirectPeer(targetPeer, offer)) {
+            is E2eeWrapResult.Encrypted -> {
+                session.sendMessage(targetPeer, wrapped.wireBytes)
+                    ?: return ActionResult.Error("BLE mesh is not running")
+                voiceCallManager.startOutgoingCall(
+                    callId = callId,
+                    peerHexId = normalized,
+                    peerName = peerName,
+                    peerInitials = peerInitials,
+                    peerColor = peerColor
+                )
+                recordActivity("Bluetooth call started", "Calling $peerName (E2EE)")
+                return ActionResult.Success("Calling $peerName over Bluetooth…")
+            }
+
+            E2eeWrapResult.MissingRecipientKey -> {
+                sendOwnProfileTo(targetPeer)
+                return ActionResult.Error("Syncing $peerName's encryption key — tap Call again in a moment")
+            }
+
+            is E2eeWrapResult.Failed -> {
+                return ActionResult.Error("Could not start encrypted call: ${wrapped.reason}")
+            }
+        }
+    }
+
+    suspend fun acceptIncomingCall(): ActionResult {
+        val incoming = voiceCallManager.callState.value as? VoiceCallState.IncomingRinging
+            ?: return ActionResult.Error("No incoming call to accept")
+        val self = dao.getSelfUser() ?: return ActionResult.Error("Profile not ready")
+        val targetPeer = runCatching { PeerId(incoming.peerHexId) }.getOrNull()
+            ?: return ActionResult.Error("Caller peer ID unavailable")
+        val remotePubKey = dao.getPeerByHexId(incoming.peerHexId)?.publicKeyBase64
+            ?: return ActionResult.Error("Caller encryption key unavailable")
+
+        val acceptSignal = MeshAppPayload.CallSignal(
+            callId = incoming.callId,
+            action = "accept",
+            callerName = self.fullName,
+            callerInitials = self.initials,
+            callerColor = self.avatarColor,
+            sentAtEpochMs = System.currentTimeMillis()
+        )
+        when (val wrapped = wrapForDirectPeer(targetPeer, acceptSignal)) {
+            is E2eeWrapResult.Encrypted -> {
+                session.sendMessage(targetPeer, wrapped.wireBytes)
+            }
+            else -> return ActionResult.Error("Could not send encrypted call acceptance")
+        }
+
+        val localPeer = session.getOrCreateLocalPeerId()
+        val myKeys = keyPairStore.getOrCreateKeyPair()
+        voiceCallManager.startActiveCall(
+            callId = incoming.callId,
+            peerHexId = incoming.peerHexId,
+            peerName = incoming.peerName,
+            peerInitials = incoming.peerInitials,
+            peerColor = incoming.peerColor,
+            hopsUsed = incoming.hopsUsed,
+            credentials = ActiveAudioCredentials(
+                localPeerHex = localPeer.value,
+                remotePeerId = targetPeer,
+                myPrivateKeyBase64 = myKeys.privateKeyBase64,
+                remotePublicKeyBase64 = remotePubKey
+            )
+        )
+        recordActivity("Bluetooth call active", "Connected with ${incoming.peerName} (E2EE)")
+        return ActionResult.Success("Connected with ${incoming.peerName}")
+    }
+
+    suspend fun declineIncomingCall() {
+        val prev = voiceCallManager.endCall()
+        if (prev is VoiceCallState.IncomingRinging) {
+            sendCallSignal(prev.peerHexId, prev.callId, "decline")
+            logCallEventInChat(prev.peerHexId, "Declined Bluetooth voice call")
+            recordActivity("Call declined", "Declined call from ${prev.peerName}")
+        }
+    }
+
+    suspend fun endActiveCall() {
+        val prev = voiceCallManager.endCall()
+        when (prev) {
+            is VoiceCallState.OutgoingRinging -> {
+                sendCallSignal(prev.peerHexId, prev.callId, "end")
+                logCallEventInChat(prev.peerHexId, "Cancelled Bluetooth voice call")
+                recordActivity("Call cancelled", "Ended call to ${prev.peerName}")
+            }
+            is VoiceCallState.Active -> {
+                sendCallSignal(prev.peerHexId, prev.callId, "end")
+                val durationLabel = formatDurationLabel(System.currentTimeMillis() - prev.startedAtEpochMs)
+                logCallEventInChat(prev.peerHexId, "Bluetooth voice call · $durationLabel")
+                recordActivity("Call ended", "${prev.peerName} ($durationLabel)")
+            }
+            is VoiceCallState.IncomingRinging -> {
+                sendCallSignal(prev.peerHexId, prev.callId, "decline")
+                logCallEventInChat(prev.peerHexId, "Declined Bluetooth voice call")
+            }
+            VoiceCallState.Idle -> Unit
+        }
+    }
+
+    fun toggleCallMute() = voiceCallManager.toggleMute()
+    fun toggleCallSpeaker() = voiceCallManager.toggleSpeaker()
+    fun toggleCallPttMode() = voiceCallManager.togglePttMode()
+    fun setCallPttPressed(pressed: Boolean) = voiceCallManager.setPttPressed(pressed)
+
+    private suspend fun sendCallSignal(peerHexId: String, callId: String, action: String) {
+        if (!session.isRunning()) return
+        val self = dao.getSelfUser() ?: return
+        val targetPeer = runCatching { PeerId(peerHexId) }.getOrNull() ?: return
+        val signal = MeshAppPayload.CallSignal(
+            callId = callId,
+            action = action,
+            callerName = self.fullName,
+            callerInitials = self.initials,
+            callerColor = self.avatarColor,
+            sentAtEpochMs = System.currentTimeMillis()
+        )
+        val wrapped = wrapForDirectPeer(targetPeer, signal)
+        if (wrapped is E2eeWrapResult.Encrypted) {
+            session.sendMessage(targetPeer, wrapped.wireBytes)
+        }
+    }
+
+    private suspend fun handleCallTimeout(callId: String, peerHexId: String, wasIncoming: Boolean) {
+        if (!wasIncoming) {
+            sendCallSignal(peerHexId, callId, "end")
+            logCallEventInChat(peerHexId, "No answer on Bluetooth voice call")
+        } else {
+            logCallEventInChat(peerHexId, "Missed Bluetooth voice call")
+        }
+        recordActivity("Call timed out", "Unanswered call (${peerHexId.take(8)}…)")
+    }
+
+    private suspend fun logCallEventInChat(peerHexId: String, label: String) {
+        val convId = startOrOpenPeerConversation(peerHexId)
+        val now = System.currentTimeMillis()
+        dao.insertMessage(
+            MessageEntity(
+                conversationId = convId,
+                entryType = "relay_notice",
+                relayLabel = label,
+                createdAt = now
+            )
+        )
+        dao.updateConversationPreview(
+            conversationId = convId,
+            preview = label,
+            displayTime = formatShortTime(now),
+            lastActivityAt = now,
+            unread = false
+        )
+    }
+
+    private fun formatDurationLabel(durationMs: Long): String {
+        val totalSec = (durationMs / 1000L).coerceAtLeast(1L)
+        val m = totalSec / 60L
+        val s = totalSec % 60L
+        return String.format(Locale.US, "%02d:%02d", m, s)
     }
 
     fun inspectUri(uri: Uri): PickedLocalFile {
@@ -647,8 +1077,9 @@ class BitChatRepository @Inject constructor(
                 "${context.packageName}.fileprovider",
                 file
             )
+            val resolvedMime = inferMimeType(file.name, mimeType)
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, mimeType ?: "*/*")
+                setDataAndType(contentUri, resolvedMime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -675,10 +1106,12 @@ class BitChatRepository @Inject constructor(
                         }
                     }
                     MeshSessionState.Stopped -> {
+                        voiceCallManager.endCall()
                         dao.clearAllBleConnectedFlags()
                         recordActivity("Mesh stopped", "BLE advertising & scanning paused")
                     }
                     is MeshSessionState.Failed -> {
+                        voiceCallManager.endCall()
                         dao.clearAllBleConnectedFlags()
                         recordActivity("Mesh error", state.reason)
                     }
@@ -732,15 +1165,20 @@ class BitChatRepository @Inject constructor(
                         // a multi-hop broadcast so distant peers also learn our name & public key.
                         scope.launch {
                             delay(600L)
-                            sendOwnProfileTo(event.peerId)
+                            sendOwnProfileTo(event.peerId, isReply = false)
+                            delay(250L)
                             broadcastOwnProfile()
+                            delay(300L)
                             flushQueuedMessages(convId, event.peerId)
                             flushQueuedMessages(BitChatInitialData.CAMPUS_BROADCAST_ID, null)
+                            delay(400L)
+                            syncRecentBroadcastsForPeer(hex)
                         }
                     }
 
                     is LinkEvent.Disconnected -> {
                         val hex = event.peerId.value
+                        syncedRemoteIdsByPeer.remove(hex)
                         dao.updatePeerConnectivity(
                             peerHexId = hex,
                             connected = false,
@@ -767,7 +1205,23 @@ class BitChatRepository @Inject constructor(
         val queued = dao.getQueuedOutgoingMessages(conversationId)
         if (queued.isEmpty()) return
 
+        var flushedCount = 0
         for (msg in queued) {
+            val attachmentFile = msg.attachmentLocalPath?.let { File(it) }?.takeIf { it.exists() && it.isFile }
+            val attachmentBytes = attachmentFile?.let { file ->
+                withContext(Dispatchers.IO) { runCatching { file.readBytes() }.getOrNull() }
+            }?.takeIf { it.size <= MAX_BLE_FILE_BYTES }
+            val attachmentTransferId = if (attachmentBytes != null && msg.attachmentName != null) {
+                "att-${UUID.randomUUID().toString().take(8)}"
+            } else {
+                null
+            }
+            val attachmentTotalChunks = if (attachmentBytes != null) {
+                computeChunkCount(attachmentBytes.size)
+            } else {
+                0
+            }
+
             val payload = MeshAppPayload.Chat(
                 conversationId = if (conv.isGroup) conv.id else (self.peerHexId ?: "me"),
                 isGroup = conv.isGroup,
@@ -779,19 +1233,44 @@ class BitChatRepository @Inject constructor(
                 attachmentName = msg.attachmentName,
                 attachmentBadge = msg.attachmentBadge,
                 attachmentSizeLabel = msg.attachmentSizeLabel,
-                sentAtEpochMs = msg.createdAt
+                sentAtEpochMs = msg.createdAt,
+                attachmentTransferId = attachmentTransferId,
+                attachmentMimeType = attachmentFile?.let { inferMimeType(it.name, null) },
+                attachmentTotalChunks = attachmentTotalChunks
             )
+            val directTarget: PeerId?
             val msgKey = if (conv.isGroup || targetPeer == null) {
+                directTarget = null
                 session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
             } else {
-                val (wireBytes, _) = wrapForDirectPeer(targetPeer, payload)
-                session.sendMessage(targetPeer, wireBytes)
+                directTarget = targetPeer
+                when (val wrapped = wrapForDirectPeer(targetPeer, payload)) {
+                    is E2eeWrapResult.Encrypted -> session.sendMessage(targetPeer, wrapped.wireBytes)
+                    E2eeWrapResult.MissingRecipientKey -> {
+                        // Keep queued until peer's public key arrives — never leak plaintext
+                        sendOwnProfileTo(targetPeer, isReply = false)
+                        break
+                    }
+                    is E2eeWrapResult.Failed -> continue
+                }
             }
             if (msgKey != null) {
                 dao.updateMessagePacketAndStatus(msg.id, msgKey.toString(), "relayed")
+                flushedCount++
+                if (attachmentTransferId != null && attachmentBytes != null) {
+                    scope.launch {
+                        streamFileChunks(
+                            transferId = attachmentTransferId,
+                            bytes = attachmentBytes,
+                            destination = directTarget
+                        )
+                    }
+                }
             }
         }
-        recordActivity("Outbox flushed", "Sent ${queued.size} queued message(s) to ${conv.title}")
+        if (flushedCount > 0) {
+            recordActivity("Outbox flushed", "Sent $flushedCount queued message(s) to ${conv.title}")
+        }
     }
 
     private fun observeMeshEvents() {
@@ -844,6 +1323,12 @@ class BitChatRepository @Inject constructor(
         val msgKeyHex = event.messageId.toString()
         val hopsUsed = (ProtocolLimits.INITIAL_TTL - event.packet.ttl).coerceAtLeast(0)
 
+        // Hot path: compact binary E2EE real-time voice audio frames (no JSON overhead)
+        if (VoiceFrameCodec.isVoiceFrame(event.packet.payload)) {
+            voiceCallManager.onIncomingVoiceFrame(sourceHex, event.packet.payload)
+            return
+        }
+
         when (val decoded = MeshAppPayloadCodec.decode(event.packet.payload)) {
             is MeshAppPayload.EncryptedEnvelope -> {
                 val localPeer = session.getOrCreateLocalPeerId()
@@ -862,11 +1347,32 @@ class BitChatRepository @Inject constructor(
                     runCatching { PeerId(sourceHex) }.getOrNull()?.let { sendOwnProfileTo(it) }
                     return
                 }
-                // Remember sender's public key for encrypted replies
-                dao.getPeerByHexId(sourceHex)?.let { existing ->
-                    if (existing.publicKeyBase64 != decoded.senderPublicKeyBase64) {
-                        dao.upsertPeer(existing.copy(publicKeyBase64 = decoded.senderPublicKeyBase64))
+                // Remember sender's public key for encrypted replies (even if peer row is new)
+                val existingPeer = dao.getPeerByHexId(sourceHex)
+                if (existingPeer != null) {
+                    if (existingPeer.publicKeyBase64 != decoded.senderPublicKeyBase64) {
+                        dao.upsertPeer(existingPeer.copy(publicKeyBase64 = decoded.senderPublicKeyBase64))
                     }
+                } else {
+                    val shortTag = sourceHex.take(6).uppercase(Locale.ROOT)
+                    dao.upsertPeer(
+                        PeerEntity(
+                            id = "peer-$sourceHex",
+                            peerHexId = sourceHex,
+                            fullName = "Peer $shortTag",
+                            initials = shortTag.take(2),
+                            avatarColor = avatarColorForPeer(sourceHex),
+                            roleLabel = if (hopsUsed == 0) "Nearby BLE Device" else "Mesh peer · $hopsUsed hop(s) away",
+                            campus = "JSSATE Bengaluru",
+                            statusLabel = if (hopsUsed == 0) "BLE Connected" else "Mesh peer · $hopsUsed hop(s) away",
+                            isSelf = false,
+                            isNearby = true,
+                            isBleConnected = true,
+                            signalBars = (5 - hopsUsed).coerceAtLeast(2),
+                            publicKeyBase64 = decoded.senderPublicKeyBase64,
+                            lastSeenAt = System.currentTimeMillis()
+                        )
+                    )
                 }
                 val inner = MeshAppPayloadCodec.decode(plaintextBytes) ?: return
                 dispatchDecodedPayload(sourceHex, msgKeyHex, hopsUsed, inner)
@@ -890,6 +1396,7 @@ class BitChatRepository @Inject constructor(
             is MeshAppPayload.FileOffer -> handleInboundFileOffer(sourceHex, decoded)
             is MeshAppPayload.FileResponse -> handleInboundFileResponse(decoded)
             is MeshAppPayload.FileChunk -> handleInboundFileChunk(decoded)
+            is MeshAppPayload.CallSignal -> handleInboundCallSignal(sourceHex, hopsUsed, decoded)
             is MeshAppPayload.EncryptedEnvelope -> Unit
             null -> {
                 val rawText = rawPayload.toString(Charsets.UTF_8).trim()
@@ -961,7 +1468,23 @@ class BitChatRepository @Inject constructor(
             )
         }
         recordActivity("Peer profile synced", "${profile.fullName} ($statusText)")
+
+        // Two-way multi-hop discovery: when we learn about a peer (direct or multi-hop)
+        // from an initial profile announcement, reply directly with our own profile +
+        // public key (marked isReply = true so there is never a reply loop).
+        val localPeer = session.getOrCreateLocalPeerId()
         runCatching { PeerId(sourceHex) }.getOrNull()?.let { targetPeer ->
+            if (!profile.isReply && sourceHex != localPeer.value) {
+                val now = System.currentTimeMillis()
+                val lastReply = lastProfileReplyAt[sourceHex] ?: 0L
+                if (now - lastReply >= PROFILE_REPLY_COOLDOWN_MS) {
+                    lastProfileReplyAt[sourceHex] = now
+                    scope.launch {
+                        sendOwnProfileTo(targetPeer, isReply = true)
+                        syncRecentBroadcastsForPeer(sourceHex)
+                    }
+                }
+            }
             flushQueuedMessages(convId, targetPeer)
         }
     }
@@ -1022,7 +1545,15 @@ class BitChatRepository @Inject constructor(
             )
         }
 
-        dao.insertMessage(
+        val hasIncomingAttachmentChunks =
+            !chat.attachmentTransferId.isNullOrBlank() && chat.attachmentTotalChunks > 0
+        val initialSizeLabel = if (hasIncomingAttachmentChunks) {
+            "Receiving over BLE…"
+        } else {
+            chat.attachmentSizeLabel
+        }
+
+        val insertedMsgId = dao.insertMessage(
             MessageEntity(
                 packetId = msgKeyHex,
                 conversationId = convId,
@@ -1033,12 +1564,24 @@ class BitChatRepository @Inject constructor(
                 hasAttachment = chat.attachmentName != null,
                 attachmentName = chat.attachmentName,
                 attachmentBadge = chat.attachmentBadge,
-                attachmentSizeLabel = chat.attachmentSizeLabel,
+                attachmentSizeLabel = initialSizeLabel,
                 deliveryStatus = "delivered",
                 displayTime = formatShortTime(chat.sentAtEpochMs),
                 createdAt = chat.sentAtEpochMs
             )
         )
+
+        if (hasIncomingAttachmentChunks && chat.attachmentTransferId != null) {
+            registerIncomingTarget(
+                transferId = chat.attachmentTransferId,
+                fileName = chat.attachmentName ?: "attachment.bin",
+                totalChunks = chat.attachmentTotalChunks,
+                target = IncomingChunkTarget.ChatAttachment(
+                    messageId = insertedMsgId,
+                    sizeBytes = 0L
+                )
+            )
+        }
 
         val preview = if (chat.isGroup) "${chat.senderName}: ${chat.text}" else chat.text
         dao.updateConversationPreview(
@@ -1071,7 +1614,20 @@ class BitChatRepository @Inject constructor(
     }
 
     private suspend fun handleInboundNote(note: MeshAppPayload.SharedNote) {
-        if (dao.getNoteByRemoteId(note.remoteId) != null) return
+        val expectsFile = note.totalChunks > 0 && !note.fileName.isNullOrBlank()
+        val existing = dao.getNoteByRemoteId(note.remoteId)
+        if (existing != null) {
+            // If we previously only received metadata without the file, allow late-arriving chunks
+            if (expectsFile && existing.localFilePath.isNullOrBlank()) {
+                registerIncomingTarget(
+                    transferId = note.remoteId,
+                    fileName = note.fileName ?: "study_note",
+                    totalChunks = note.totalChunks,
+                    target = IncomingChunkTarget.SharedNoteFile(note.remoteId)
+                )
+            }
+            return
+        }
         dao.insertNote(
             SharedNoteEntity(
                 remoteId = note.remoteId,
@@ -1086,19 +1642,109 @@ class BitChatRepository @Inject constructor(
                 mimeType = note.mimeType,
                 sizeBytes = note.sizeBytes,
                 sizeLabel = note.sizeLabel,
-                availableOffline = true,
+                availableOffline = !expectsFile,
                 displayDate = formatShortTime(note.createdAtEpochMs),
                 createdAt = note.createdAtEpochMs
             )
         )
+        if (expectsFile) {
+            registerIncomingTarget(
+                transferId = note.remoteId,
+                fileName = note.fileName ?: "study_note",
+                totalChunks = note.totalChunks,
+                target = IncomingChunkTarget.SharedNoteFile(note.remoteId)
+            )
+        }
         recordActivity("Study note received", "\"${note.title}\" (${note.category})")
     }
 
+    private suspend fun handleInboundCallSignal(
+        sourceHex: String,
+        hopsUsed: Int,
+        signal: MeshAppPayload.CallSignal
+    ) {
+        when (signal.action) {
+            "offer" -> {
+                if (voiceCallManager.isBusy()) {
+                    sendCallSignal(sourceHex, signal.callId, "busy")
+                    return
+                }
+                sendCallSignal(sourceHex, signal.callId, "ringing")
+                voiceCallManager.onIncomingOffer(signal, sourceHex, hopsUsed)
+                recordActivity("Incoming call", "${signal.callerName} calling over Bluetooth ($hopsUsed hop(s))")
+            }
+
+            "ringing" -> {
+                voiceCallManager.markOutgoingRinging(signal.callId)
+            }
+
+            "accept" -> {
+                val outgoing = voiceCallManager.callState.value as? VoiceCallState.OutgoingRinging ?: return
+                if (outgoing.callId != signal.callId) return
+                val targetPeer = runCatching { PeerId(sourceHex) }.getOrNull() ?: return
+                val remotePubKey = dao.getPeerByHexId(sourceHex)?.publicKeyBase64 ?: return
+                val localPeer = session.getOrCreateLocalPeerId()
+                val myKeys = keyPairStore.getOrCreateKeyPair()
+                voiceCallManager.startActiveCall(
+                    callId = signal.callId,
+                    peerHexId = sourceHex,
+                    peerName = outgoing.peerName,
+                    peerInitials = outgoing.peerInitials,
+                    peerColor = outgoing.peerColor,
+                    hopsUsed = hopsUsed,
+                    credentials = ActiveAudioCredentials(
+                        localPeerHex = localPeer.value,
+                        remotePeerId = targetPeer,
+                        myPrivateKeyBase64 = myKeys.privateKeyBase64,
+                        remotePublicKeyBase64 = remotePubKey
+                    )
+                )
+                recordActivity("Call connected", "Active E2EE voice call with ${outgoing.peerName}")
+            }
+
+            "decline" -> {
+                val current = voiceCallManager.callState.value
+                if (current is VoiceCallState.OutgoingRinging && current.callId == signal.callId) {
+                    voiceCallManager.endCall()
+                    logCallEventInChat(sourceHex, "${current.peerName} declined Bluetooth call")
+                    recordActivity("Call declined", "${current.peerName} declined")
+                }
+            }
+
+            "busy" -> {
+                val current = voiceCallManager.callState.value
+                if (current is VoiceCallState.OutgoingRinging && current.callId == signal.callId) {
+                    voiceCallManager.endCall()
+                    logCallEventInChat(sourceHex, "${current.peerName} is busy on another call")
+                    recordActivity("Peer busy", "${current.peerName} is on another call")
+                }
+            }
+
+            "end" -> {
+                val current = voiceCallManager.callState.value
+                val matches = when (current) {
+                    is VoiceCallState.Active -> current.callId == signal.callId
+                    is VoiceCallState.IncomingRinging -> current.callId == signal.callId
+                    is VoiceCallState.OutgoingRinging -> current.callId == signal.callId
+                    VoiceCallState.Idle -> false
+                }
+                if (matches) {
+                    val prev = voiceCallManager.endCall()
+                    val label = when (prev) {
+                        is VoiceCallState.Active -> {
+                            "Bluetooth voice call · ${formatDurationLabel(System.currentTimeMillis() - prev.startedAtEpochMs)}"
+                        }
+                        is VoiceCallState.IncomingRinging -> "Missed Bluetooth voice call"
+                        else -> "Bluetooth voice call ended"
+                    }
+                    logCallEventInChat(sourceHex, label)
+                    recordActivity("Call ended", label)
+                }
+            }
+        }
+    }
+
     private suspend fun handleInboundFileOffer(sourceHex: String, offer: MeshAppPayload.FileOffer) {
-        incomingBuffers[offer.transferId] = IncomingChunkBuffer(
-            fileName = offer.fileName,
-            totalChunks = offer.totalChunks.coerceAtLeast(1)
-        )
         val peer = dao.getPeerByHexId(sourceHex)
         dao.upsertTransfer(
             FileTransferEntity(
@@ -1118,6 +1764,12 @@ class BitChatRepository @Inject constructor(
                 createdAt = offer.createdAtEpochMs
             )
         )
+        registerIncomingTarget(
+            transferId = offer.transferId,
+            fileName = offer.fileName,
+            totalChunks = offer.totalChunks.coerceAtLeast(1),
+            target = IncomingChunkTarget.FileTransfer(offer.transferId)
+        )
         recordActivity("Incoming file offer", "${offer.fileName} from ${offer.senderName}")
     }
 
@@ -1130,70 +1782,185 @@ class BitChatRepository @Inject constructor(
         }
 
         scope.launch {
-            val chunkSize = MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES
-            val totalChunks = max(1, ceil(pending.bytes.size.toDouble() / chunkSize).toInt())
-            for (index in 0 until totalChunks) {
-                val start = index * chunkSize
-                val end = (start + chunkSize).coerceAtMost(pending.bytes.size)
-                val slice = pending.bytes.copyOfRange(start, end)
-                val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
-                val chunkPayload = MeshAppPayload.FileChunk(
-                    transferId = response.transferId,
-                    chunkIndex = index,
-                    totalChunks = totalChunks,
-                    dataBase64 = b64
+            val totalChunks = computeChunkCount(pending.bytes.size)
+            val ok = streamFileChunks(
+                transferId = response.transferId,
+                bytes = pending.bytes,
+                destination = pending.destination
+            ) { sentChunks, total ->
+                val progress = ((sentChunks.toDouble() / total) * 100).roundToInt().coerceIn(1, 100)
+                val status = if (sentChunks >= total) "sent" else "sending"
+                dao.updateTransferStatus(
+                    response.transferId,
+                    status,
+                    progress,
+                    formatShortTime(System.currentTimeMillis())
                 )
-                val (chunkWire, _) = wrapForDirectPeer(pending.destination, chunkPayload)
-                session.sendMessage(pending.destination, chunkWire)
-                val progress = (((index + 1).toDouble() / totalChunks) * 100).roundToInt().coerceIn(1, 100)
-                val status = if (index + 1 >= totalChunks) "sent" else "sending"
-                dao.updateTransferStatus(response.transferId, status, progress, formatShortTime(System.currentTimeMillis()))
-                delay(40)
             }
-            recordActivity("File sent over BLE", "${pending.fileName} ($totalChunks chunks)")
+            if (ok) {
+                recordActivity("Encrypted file sent", "${pending.fileName} ($totalChunks chunks)")
+            } else {
+                dao.updateTransferStatus(
+                    response.transferId,
+                    "failed",
+                    0,
+                    formatShortTime(System.currentTimeMillis())
+                )
+                recordActivity("File send failed", "${pending.fileName}: could not encrypt/send chunks")
+            }
         }
     }
 
     private suspend fun handleInboundFileChunk(chunk: MeshAppPayload.FileChunk) {
-        val buffer = incomingBuffers[chunk.transferId] ?: return
         val bytes = try {
             Base64.decode(chunk.dataBase64, Base64.DEFAULT)
         } catch (_: Exception) {
             return
         }
+        val buffer = incomingBuffers.computeIfAbsent(chunk.transferId) {
+            IncomingChunkBuffer(totalChunks = chunk.totalChunks.coerceAtLeast(1))
+        }
+        if (buffer.totalChunks <= 0 && chunk.totalChunks > 0) {
+            buffer.totalChunks = chunk.totalChunks
+        }
         buffer.chunks[chunk.chunkIndex] = bytes
-        val progress = ((buffer.chunks.size.toDouble() / buffer.totalChunks) * 100)
-            .roundToInt()
-            .coerceIn(1, 99)
 
-        if (buffer.chunks.size >= buffer.totalChunks) {
-            incomingBuffers.remove(chunk.transferId)
-            val output = ByteArrayOutputStream()
-            for (i in 0 until buffer.totalChunks) {
-                buffer.chunks[i]?.let { output.write(it) }
+        val currentTarget = buffer.target
+        if (currentTarget is IncomingChunkTarget.FileTransfer && buffer.totalChunks > 0) {
+            val progress = ((buffer.chunks.size.toDouble() / buffer.totalChunks) * 100)
+                .roundToInt()
+                .coerceIn(1, 99)
+            if (buffer.chunks.size < buffer.totalChunks) {
+                dao.updateTransferStatus(
+                    currentTarget.transferId,
+                    "sending",
+                    progress,
+                    formatShortTime(System.currentTimeMillis())
+                )
             }
-            val savedFile = saveRawBytesToFilesDir(buffer.fileName, output.toByteArray())
-            dao.updateTransferStatus(
-                transferId = chunk.transferId,
-                status = "received",
-                progress = 100,
-                displayTime = formatShortTime(System.currentTimeMillis()),
-                localFilePath = savedFile.absolutePath
-            )
-            recordActivity("File received", "${buffer.fileName} saved to device")
-        } else {
-            dao.updateTransferStatus(chunk.transferId, "sending", progress, formatShortTime(System.currentTimeMillis()))
+        }
+
+        tryFinalizeIncomingBuffer(chunk.transferId, buffer)
+    }
+
+    private suspend fun registerIncomingTarget(
+        transferId: String,
+        fileName: String,
+        totalChunks: Int,
+        target: IncomingChunkTarget
+    ) {
+        val buffer = incomingBuffers.computeIfAbsent(transferId) {
+            IncomingChunkBuffer()
+        }
+        buffer.fileName = fileName
+        buffer.totalChunks = totalChunks.coerceAtLeast(1)
+        buffer.target = target
+        tryFinalizeIncomingBuffer(transferId, buffer)
+    }
+
+    private suspend fun tryFinalizeIncomingBuffer(
+        transferId: String,
+        buffer: IncomingChunkBuffer
+    ) {
+        val target = buffer.target ?: return
+        val total = buffer.totalChunks
+        if (total <= 0 || buffer.chunks.size < total) return
+        if (!buffer.finalized.compareAndSet(false, true)) return
+
+        incomingBuffers.remove(transferId)
+        val output = ByteArrayOutputStream()
+        for (i in 0 until total) {
+            buffer.chunks[i]?.let { output.write(it) }
+        }
+        val assembledBytes = output.toByteArray()
+        val resolvedName = buffer.fileName ?: "received_file.bin"
+        val savedFile = saveRawBytesToFilesDir(resolvedName, assembledBytes)
+
+        when (target) {
+            is IncomingChunkTarget.FileTransfer -> {
+                dao.updateTransferStatus(
+                    transferId = target.transferId,
+                    status = "received",
+                    progress = 100,
+                    displayTime = formatShortTime(System.currentTimeMillis()),
+                    localFilePath = savedFile.absolutePath
+                )
+                recordActivity("File received", "$resolvedName saved to device")
+            }
+
+            is IncomingChunkTarget.ChatAttachment -> {
+                dao.updateMessageAttachment(
+                    messageId = target.messageId,
+                    localPath = savedFile.absolutePath,
+                    sizeLabel = "${formatFileSize(assembledBytes.size.toLong())} · Tap to open"
+                )
+                recordActivity("Chat file received", "$resolvedName ready to open")
+            }
+
+            is IncomingChunkTarget.SharedNoteFile -> {
+                dao.updateNoteLocalFile(
+                    remoteId = target.remoteId,
+                    localFilePath = savedFile.absolutePath,
+                    availableOffline = true
+                )
+                recordActivity("Study note file received", "$resolvedName saved offline")
+            }
+        }
+    }
+
+    private suspend fun streamFileChunks(
+        transferId: String,
+        bytes: ByteArray,
+        destination: PeerId?,
+        onProgress: (suspend (sentChunks: Int, totalChunks: Int) -> Unit)? = null
+    ): Boolean {
+        val chunkSize = MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES
+        val totalChunks = computeChunkCount(bytes.size)
+        session.setHighThroughputMode(true)
+        try {
+            for (index in 0 until totalChunks) {
+                val start = index * chunkSize
+                val end = (start + chunkSize).coerceAtMost(bytes.size)
+                val slice = bytes.copyOfRange(start, end)
+                val b64 = Base64.encodeToString(slice, Base64.NO_WRAP)
+                val chunkPayload = MeshAppPayload.FileChunk(
+                    transferId = transferId,
+                    chunkIndex = index,
+                    totalChunks = totalChunks,
+                    dataBase64 = b64
+                )
+                if (destination != null) {
+                    val wrapped = wrapForDirectPeer(destination, chunkPayload)
+                    if (wrapped !is E2eeWrapResult.Encrypted) {
+                        return false
+                    }
+                    session.sendMessage(destination, wrapped.wireBytes) ?: return false
+                } else {
+                    session.sendBroadcast(MeshAppPayloadCodec.encode(chunkPayload)) ?: return false
+                }
+                onProgress?.invoke(index + 1, totalChunks)
+                delay(40)
+            }
+            return true
+        } finally {
+            if (voiceCallManager.callState.value !is VoiceCallState.Active) {
+                session.setHighThroughputMode(false)
+            }
         }
     }
 
     private suspend fun wrapForDirectPeer(
         destination: PeerId,
         payload: MeshAppPayload
-    ): Pair<ByteArray, Boolean> {
-        val plainBytes = MeshAppPayloadCodec.encode(payload)
+    ): E2eeWrapResult {
+        val plainBytes = try {
+            MeshAppPayloadCodec.encode(payload)
+        } catch (e: Exception) {
+            return E2eeWrapResult.Failed(e.message ?: "Payload exceeds BLE packet limit")
+        }
         val recipientPubKey = dao.getPeerByHexId(destination.value)?.publicKeyBase64
         if (recipientPubKey.isNullOrBlank()) {
-            return plainBytes to false
+            return E2eeWrapResult.MissingRecipientKey
         }
         return try {
             val localPeer = session.getOrCreateLocalPeerId()
@@ -1210,13 +1977,13 @@ class BitChatRepository @Inject constructor(
                 ivBase64 = box.ivBase64,
                 ciphertextBase64 = box.ciphertextBase64
             )
-            MeshAppPayloadCodec.encode(envelope) to true
-        } catch (_: Exception) {
-            plainBytes to false
+            E2eeWrapResult.Encrypted(MeshAppPayloadCodec.encode(envelope))
+        } catch (e: Exception) {
+            E2eeWrapResult.Failed(e.message ?: e.javaClass.simpleName)
         }
     }
 
-    private suspend fun sendOwnProfileTo(destination: PeerId) {
+    private suspend fun sendOwnProfileTo(destination: PeerId, isReply: Boolean = false) {
         if (!session.isRunning()) return
         val self = dao.getSelfUser() ?: return
         val peerId = session.getOrCreateLocalPeerId()
@@ -1228,7 +1995,8 @@ class BitChatRepository @Inject constructor(
             avatarColor = self.avatarColor,
             roleLabel = self.roleLabel,
             campus = self.campus,
-            publicKeyBase64 = myKeys.publicKeyBase64
+            publicKeyBase64 = myKeys.publicKeyBase64,
+            isReply = isReply
         )
         session.sendMessage(destination, MeshAppPayloadCodec.encode(payload))
     }
@@ -1245,9 +2013,104 @@ class BitChatRepository @Inject constructor(
             avatarColor = self.avatarColor,
             roleLabel = self.roleLabel,
             campus = self.campus,
-            publicKeyBase64 = myKeys.publicKeyBase64
+            publicKeyBase64 = myKeys.publicKeyBase64,
+            isReply = false
         )
         session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
+    }
+
+    /**
+     * Re-broadcasts recent local announcements and study notes when a new peer
+     * connects (or is discovered over multi-hop), so content posted while offline
+     * automatically propagates across the BLE mesh. Receivers deduplicate by remoteId.
+     */
+    private suspend fun syncRecentBroadcastsForPeer(peerHex: String) {
+        if (!session.isRunning() || session.readyPeers().isEmpty()) return
+        val syncedForPeer = syncedRemoteIdsByPeer.computeIfAbsent(peerHex) {
+            ConcurrentHashMap.newKeySet()
+        }
+
+        val recentAnnouncements = dao.getRecentAnnouncements(limit = 10)
+        var syncedCount = 0
+        for (ann in recentAnnouncements) {
+            if (!syncedForPeer.add(ann.remoteId)) continue
+            val payload = MeshAppPayload.Announcement(
+                remoteId = ann.remoteId,
+                tag = ann.tag,
+                title = ann.title,
+                body = ann.body,
+                authorName = ann.authorName,
+                authorInitials = ann.authorInitials,
+                authorColor = ann.authorColor,
+                createdAtEpochMs = ann.createdAt
+            )
+            runCatching {
+                session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
+                syncedCount++
+            }
+            delay(80)
+        }
+
+        val recentNotes = dao.getRecentNotes(limit = 5)
+        for (note in recentNotes) {
+            if (!syncedForPeer.add(note.remoteId)) continue
+            val fileBytes = note.localFilePath?.let { path ->
+                val f = File(path)
+                if (f.exists() && f.isFile && f.length() <= MAX_BLE_FILE_BYTES) {
+                    withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() }
+                } else {
+                    null
+                }
+            }
+            val totalChunks = if (fileBytes != null) computeChunkCount(fileBytes.size) else 0
+            val payload = MeshAppPayload.SharedNote(
+                remoteId = note.remoteId,
+                category = note.category,
+                title = note.title,
+                description = note.description,
+                noteType = note.noteType,
+                authorName = note.authorName,
+                authorInitials = note.authorInitials,
+                authorColor = note.authorColor,
+                fileName = note.fileName,
+                mimeType = note.mimeType,
+                sizeBytes = note.sizeBytes,
+                sizeLabel = note.sizeLabel,
+                createdAtEpochMs = note.createdAt,
+                totalChunks = totalChunks
+            )
+            runCatching {
+                session.sendBroadcast(MeshAppPayloadCodec.encode(payload))
+                syncedCount++
+            }
+            if (fileBytes != null && totalChunks > 0) {
+                streamFileChunks(
+                    transferId = note.remoteId,
+                    bytes = fileBytes,
+                    destination = null
+                )
+            }
+            delay(80)
+        }
+
+        if (syncedCount > 0) {
+            recordActivity("Offline sync complete", "Shared $syncedCount announcement/note item(s) across mesh")
+        }
+    }
+
+    private fun computeChunkCount(byteLength: Int): Int {
+        return max(1, ceil(byteLength.toDouble() / MeshAppPayloadCodec.MAX_RAW_CHUNK_BYTES).toInt())
+    }
+
+    private fun inferMimeType(fileName: String, providedMime: String?): String {
+        if (!providedMime.isNullOrBlank() && providedMime != "application/octet-stream" && providedMime != "*/*") {
+            return providedMime
+        }
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        }
+        return "*/*"
     }
 
     private suspend fun persistLocalFile(picked: PickedLocalFile): String? = withContext(Dispatchers.IO) {
@@ -1284,6 +2147,7 @@ class BitChatRepository @Inject constructor(
 
     companion object {
         const val MAX_BLE_FILE_BYTES: Int = 512 * 1024
+        private const val PROFILE_REPLY_COOLDOWN_MS: Long = 10_000L
 
         fun formatShortTime(epochMs: Long): String {
             return SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(epochMs))

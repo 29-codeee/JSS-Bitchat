@@ -1,7 +1,11 @@
 package com.jss.bitchat.ui
 
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.jss.bitchat.core.voice.VoiceCallState
 import com.jss.bitchat.ui.components.BrandMark
 import com.jss.bitchat.ui.components.MeshStatusPill
 import com.jss.bitchat.ui.mesh.MeshUiState
@@ -53,6 +58,9 @@ import com.jss.bitchat.ui.screens.FilesScreen
 import com.jss.bitchat.ui.screens.MeshDashboardScreen
 import com.jss.bitchat.ui.screens.NotesScreen
 import com.jss.bitchat.ui.screens.OnboardingScreen
+import com.jss.bitchat.ui.screens.VoiceCallOverlay
+import com.jss.bitchat.ui.theme.CampusAmberBg
+import com.jss.bitchat.ui.theme.CampusAmberText
 import com.jss.bitchat.ui.theme.CampusBg
 import com.jss.bitchat.ui.theme.CampusBorder
 import com.jss.bitchat.ui.theme.CampusGreen
@@ -85,6 +93,7 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val activeConversationId by viewModel.activeConversationId.collectAsStateWithLifecycle()
     val meshState by viewModel.meshUiState.collectAsStateWithLifecycle()
+    val isBluetoothEnabled by viewModel.isBluetoothEnabled.collectAsStateWithLifecycle()
     val peers by viewModel.peers.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val activeMessages by viewModel.activeMessages.collectAsStateWithLifecycle()
@@ -92,6 +101,48 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
     val notes by viewModel.notes.collectAsStateWithLifecycle()
     val transfers by viewModel.transfers.collectAsStateWithLifecycle()
     val meshActivity by viewModel.meshActivity.collectAsStateWithLifecycle()
+    val voiceCallState by viewModel.voiceCallState.collectAsStateWithLifecycle()
+
+    var pendingCallPeerHex by remember { mutableStateOf<String?>(null) }
+    var pendingAcceptCall by remember { mutableStateOf(false) }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val peerToCall = pendingCallPeerHex
+        val shouldAccept = pendingAcceptCall
+        pendingCallPeerHex = null
+        pendingAcceptCall = false
+        if (granted) {
+            if (shouldAccept) {
+                viewModel.acceptIncomingCall()
+            } else if (peerToCall != null) {
+                viewModel.startVoiceCall(peerToCall)
+            }
+        } else {
+            viewModel.showToast("Allow Microphone permission to make Bluetooth voice calls")
+        }
+    }
+
+    fun startVoiceCallWithMicPermission(peerHexId: String) {
+        if (viewModel.hasRecordAudioPermission()) {
+            viewModel.startVoiceCall(peerHexId)
+        } else {
+            pendingCallPeerHex = peerHexId
+            pendingAcceptCall = false
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun acceptIncomingCallWithMicPermission() {
+        if (viewModel.hasRecordAudioPermission()) {
+            viewModel.acceptIncomingCall()
+        } else {
+            pendingCallPeerHex = null
+            pendingAcceptCall = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
@@ -100,31 +151,62 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
         }
     }
 
-    // Automatically request BLE permissions (first launch) and start the BLE
-    // mesh once per app launch so users connect without extra clicks.
+    // Automatically request BLE permissions, prompt to turn on Bluetooth if OFF,
+    // and start the BLE mesh once per app launch so users connect without extra clicks.
     var autoStartAttempted by rememberSaveable { mutableStateOf(false) }
+
+    val bluetoothEnableLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (viewModel.isBluetoothEnabledNow()) {
+            viewModel.startMesh()
+        } else {
+            viewModel.onBluetoothDisabled()
+            viewModel.showToast("Turn on Bluetooth to chat and relay messages offline")
+        }
+    }
+
+    fun requestEnableBluetoothOrStart() {
+        if (viewModel.isBluetoothEnabledNow()) {
+            viewModel.startMesh()
+        } else {
+            viewModel.onBluetoothDisabled()
+            runCatching {
+                bluetoothEnableLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            }.onFailure {
+                viewModel.showToast("Please switch on Bluetooth in your phone settings")
+            }
+        }
+    }
+
     val autoPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         val stillMissing = viewModel.missingPermissions()
         if (stillMissing.isEmpty()) {
-            viewModel.startMesh()
+            requestEnableBluetoothOrStart()
         } else {
             viewModel.onPermissionDenied(stillMissing)
             viewModel.showToast("Allow Nearby Devices / Bluetooth permission to connect to peers")
         }
     }
 
+    fun requestPermissionsAndStartMesh() {
+        val missing = viewModel.missingPermissions()
+        if (missing.isEmpty()) {
+            requestEnableBluetoothOrStart()
+        } else {
+            val toRequest = missing + viewModel.optionalPermissions()
+            autoPermissionLauncher.launch(toRequest.toTypedArray())
+        }
+    }
+
     LaunchedEffect(selfProfile?.id) {
-        if (!autoStartAttempted && meshState is MeshUiState.Stopped) {
+        if (!autoStartAttempted &&
+            (meshState is MeshUiState.Stopped || meshState is MeshUiState.BluetoothDisabled)
+        ) {
             autoStartAttempted = true
-            val missing = viewModel.missingPermissions()
-            if (missing.isEmpty()) {
-                viewModel.startMesh()
-            } else {
-                val toRequest = missing + viewModel.optionalPermissions()
-                autoPermissionLauncher.launch(toRequest.toTypedArray())
-            }
+            requestPermissionsAndStartMesh()
         }
     }
 
@@ -180,6 +262,42 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                             )
                         }
                         HorizontalDivider(color = CampusBorder)
+                        if (!isBluetoothEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(CampusAmberBg)
+                                    .clickable { requestPermissionsAndStartMesh() }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Bluetooth,
+                                        contentDescription = null,
+                                        tint = CampusAmberText
+                                    )
+                                    Text(
+                                        text = "Bluetooth is off · Tap to switch on",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = CampusAmberText
+                                    )
+                                }
+                                Text(
+                                    text = "TURN ON",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = CampusAmberText
+                                )
+                            }
+                            HorizontalDivider(color = CampusBorder)
+                        }
                     }
                 }
             }
@@ -262,6 +380,9 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                     },
                     onRetryMessage = { msgId ->
                         viewModel.retryMessage(msgId)
+                    },
+                    onStartVoiceCall = { peerHex ->
+                        startVoiceCallWithMicPermission(peerHex)
                     }
                 )
             } else {
@@ -286,6 +407,8 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
                         onNoteClicked = { note ->
                             if (!note.localFilePath.isNullOrBlank()) {
                                 viewModel.openLocalFile(note.localFilePath, note.mimeType)
+                            } else if (!note.fileName.isNullOrBlank() && !note.availableOffline) {
+                                viewModel.showToast("Receiving \"${note.fileName}\" over Bluetooth LE…")
                             } else {
                                 viewModel.showToast("\"${note.title}\" saved offline (${note.sizeLabel})")
                             }
@@ -305,19 +428,36 @@ fun BitChatApp(viewModel: MainViewModel = hiltViewModel()) {
 
                     AppTab.MESH -> MeshDashboardScreen(
                         meshState = meshState,
+                        isBluetoothEnabled = isBluetoothEnabled,
                         selfProfile = selfProfile,
                         peers = peers,
                         meshActivity = meshActivity,
                         missingPermissions = viewModel::missingPermissions,
                         optionalPermissions = viewModel::optionalPermissions,
-                        onStartMesh = viewModel::startMesh,
+                        onStartMesh = { requestEnableBluetoothOrStart() },
                         onStopMesh = viewModel::stopMesh,
                         onPermissionDenied = viewModel::onPermissionDenied,
                         onOpenPeerChat = viewModel::openChatWithPeer,
+                        onCallPeer = { peerHex ->
+                            startVoiceCallWithMicPermission(peerHex)
+                        },
                         onUpdateProfile = viewModel::updateSelfProfile
                     )
                 }
             }
         }
+    }
+
+    if (voiceCallState !is VoiceCallState.Idle) {
+        VoiceCallOverlay(
+            callState = voiceCallState,
+            onAccept = { acceptIncomingCallWithMicPermission() },
+            onDecline = viewModel::declineIncomingCall,
+            onEndCall = viewModel::endActiveCall,
+            onToggleMute = viewModel::toggleCallMute,
+            onToggleSpeaker = viewModel::toggleCallSpeaker,
+            onTogglePttMode = viewModel::toggleCallPttMode,
+            onPttPressedChanged = viewModel::setCallPttPressed
+        )
     }
 }

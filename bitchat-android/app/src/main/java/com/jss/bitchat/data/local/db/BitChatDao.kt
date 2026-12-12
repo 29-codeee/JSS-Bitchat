@@ -127,10 +127,20 @@ interface BitChatDao {
 
     @Query(
         """
+        UPDATE messages
+        SET attachmentLocalPath = :localPath,
+            attachmentSizeLabel = :sizeLabel
+        WHERE id = :messageId
+        """
+    )
+    suspend fun updateMessageAttachment(messageId: Long, localPath: String, sizeLabel: String)
+
+    @Query(
+        """
         SELECT * FROM messages
         WHERE conversationId = :conversationId
           AND senderId = 'me'
-          AND deliveryStatus = 'queued'
+          AND deliveryStatus IN ('queued', 'failed')
           AND entryType = 'message'
         ORDER BY createdAt ASC, id ASC
         """
@@ -147,6 +157,9 @@ interface BitChatDao {
     @Query("SELECT * FROM announcements WHERE remoteId = :remoteId LIMIT 1")
     suspend fun getAnnouncementByRemoteId(remoteId: String): AnnouncementEntity?
 
+    @Query("SELECT * FROM announcements ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun getRecentAnnouncements(limit: Int = 20): List<AnnouncementEntity>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAnnouncement(announcement: AnnouncementEntity): Long
 
@@ -162,6 +175,19 @@ interface BitChatDao {
 
     @Query("SELECT * FROM shared_notes WHERE remoteId = :remoteId LIMIT 1")
     suspend fun getNoteByRemoteId(remoteId: String): SharedNoteEntity?
+
+    @Query("SELECT * FROM shared_notes ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun getRecentNotes(limit: Int = 10): List<SharedNoteEntity>
+
+    @Query(
+        """
+        UPDATE shared_notes
+        SET localFilePath = :localFilePath,
+            availableOffline = :availableOffline
+        WHERE remoteId = :remoteId
+        """
+    )
+    suspend fun updateNoteLocalFile(remoteId: String, localFilePath: String, availableOffline: Boolean)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertNote(note: SharedNoteEntity): Long
