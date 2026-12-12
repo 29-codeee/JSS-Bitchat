@@ -3,7 +3,7 @@
 # JSS BitChat
 ### *When the bars disappear, the campus becomes the network.*
 
-**An offline-first Android app for encrypted multi-hop chat, live Bluetooth voice calling, campus announcements, study notes, and peer-to-peer file sharing — powered purely by Bluetooth Low Energy (BLE) with zero internet or cellular signal.**
+**An offline-first Android app for end-to-end encrypted multi-hop direct & private group chat, live Bluetooth voice calling, campus announcements, resilient study notes, system notifications, and peer-to-peer file sharing — powered purely by Bluetooth Low Energy (BLE) with zero internet or cellular signal.**
 
 [![Platform](https://img.shields.io/badge/Android_App-API_26%2B_(Android_8.0%2B)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](bitchat-android/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](bitchat-android/)
@@ -29,13 +29,13 @@ Install `JSS BitChat` on Android 8.0+ phones (API 26+) and it runs completely of
 
 | Tab in the Android App | What It Actually Does Over Bluetooth LE |
 | :--- | :--- |
-| **Messages** | 1-to-1 **E2E-encrypted direct chat** (with real encrypted file attachments, delivery ACKs, automatic retries, and offline store-and-forward queuing) + **Campus Broadcast** multi-hop group channel. Tap the **Phone icon** in any 1-to-1 chat to place a live offline Bluetooth voice call. |
-| **Bulletin (Announcements)** | Broadcast tagged updates (`Campus update`, `Academic`, `Community`) across the entire reachable BLE mesh with deduplication (`remoteId`) and automatic offline sync when new peers walk into range. |
-| **Notes** | Share categorized study materials (`Computer Science`, `Biology`, `Mathematics`) with **actual file bytes transferred over BLE chunks**, saved locally to device storage, and opened offline via Android `FileProvider`. |
-| **Files** | Peer-to-peer **multi-file sharing** with encrypted Offer → Accept/Decline → Chunked Transfer progress tracking (up to 512 KB per file), reassembled and saved directly on the recipient's phone. |
+| **Messages** | 1-to-1 **E2E-encrypted direct chat** + **Private E2EE Groups** (create groups with selected classmates, add people, rename, view live member status, leave, filter by `All` / `Groups` / `Unread`) + **Campus Broadcast** channel. Includes encrypted file attachments, delivery ACKs, automatic offline store-and-forward, chat/message deletion (long-press a bubble to delete), and one-tap **offline Bluetooth voice calling**. |
+| **Bulletin (Announcements)** | Broadcast tagged updates (`Campus update`, `Academic`, `Community`) across the entire reachable BLE mesh with deduplication (`remoteId`), automatic offline sync when new peers walk into range, heads-up notifications, and delete controls. |
+| **Notes** | Share categorized study materials (`Computer Science`, `Biology`, `Mathematics`) with **actual file bytes transferred over BLE chunks** using outbound queue backpressure, live chunk progress (`Receiving BLE X/Y`), **automatic + tap-to-retry missing-chunk recovery (`FileChunkRequest`)**, offline opening via Android `FileProvider`, notifications, and delete controls (with local file cleanup). |
+| **Files** | Peer-to-peer **multi-file sharing** with encrypted Offer → Accept/Decline → Backpressure-paced Chunked Transfer progress tracking (up to 512 KB per file), reassembled and saved directly on the recipient's phone, with per-transfer delete and clear-history controls. |
 | **Mesh** | Live BLE Mesh Dashboard: 128-bit Peer ID, one-tap Bluetooth enable prompt (`ACTION_REQUEST_ENABLE`), live connected & multi-hop peers, direct Call/Chat triggers, profile editor, and a real-time mesh telemetry log (handshakes, relays, ACKs, TTL drops). |
 
-> **Bonus Companion Server:** The repo root also includes an optional **Node.js + Express + PostgreSQL / embedded PGlite** web app (`server.js`, `app.js`, `index.html`) for local campus Wi-Fi or cloud mirroring via Server-Sent Events (SSE). The Android app works 100% independently without it.
+> **Bonus Companion Server:** The repo root also includes an optional **Node.js + Express + PostgreSQL / embedded PGlite** web app (`server.js`, `app.js`, `index.html`) for local campus Wi-Fi or cloud mirroring via Server-Sent Events (SSE), complete with member-scoped private groups and full delete support. The Android app works 100% independently without it.
 
 ---
 
@@ -63,16 +63,22 @@ Install `JSS BitChat` on Android 8.0+ phones (API 26+) and it runs completely of
    - **Loop-free up to 5 hops (`INITIAL_TTL = 5`):** `DuplicateCache` records `packetId` *before* relaying and never bounces packets back to the ingress peer.
    - **Two-Way Multi-Hop Peer Discovery:** When Phone C joins via Middle Phone B, C broadcasts its profile + P-256 public key; Phone A receives it over 1 hop and automatically replies directly with `isReply = true` (rate-limited, loop-free), so both distant phones discover each other and exchange public keys before the first message is typed.
    - **Store-and-Forward + Auto-Recovery:** Messages sent while offline or during a brief BLE drop queue in Room SQLite and automatically flush (E2E-encrypted) the moment the peer reconnects.
+   - **Queue Backpressure & Selective Chunk Recovery:** Large study notes and file transfers pace chunks against `ForwardingQueue` depth so the 64-frame router queue never overflows. If a packet drops or a device reconnects mid-transfer, an automatic stall watchdog (plus tap-to-retry) sends `FileChunkRequest(missingIndices)` and recovers only the missing chunks reliably.
+
+3. **Real-Time Notifications & Deep Linking (`service/BitChatNotificationHelper.kt`)**
+   - Dedicated high-importance Android notification channels for **Messages** (direct chats, private groups, group invites, broadcasts), **Campus Announcements**, and **Shared Study Notes** (both on arrival and once an attached file finishes saving offline).
+   - Smart suppression skips redundant banners when you are already viewing that exact conversation in the foreground; tapping any notification deep-links straight into the corresponding chat or tab.
 
 ---
 
 ## Blind-Relay End-to-End Encryption
 
-Private 1-to-1 chats, file offers, file responses, file chunks, call signaling, and voice audio **never fall back to plaintext**:
+Private 1-to-1 chats, **private groups (`GroupSync`, group messages, and group attachments)**, file offers, file responses, file chunks, call signaling, and voice audio **never fall back to plaintext**:
 
 - **Key Exchange:** Persistent per-device **ECDH P-256 (`secp256r1`)** keypair stored locally in DataStore (`DataStoreKeyPairStore`), paired with a canonical 128-bit `PeerId`.
 - **Key Derivation:** Domain-separated SHA-256 KDF bound to both sorted Peer IDs (`jss-bitchat-e2ee-v1:<peerA>:<peerB> || sharedSecret`).
 - **Authenticated Encryption:** **AES-256-GCM** (96-bit random IV, 128-bit auth tag) with Additional Authenticated Data (`senderPeerHex->recipientPeerHex`) to prevent tampering or spoofing.
+- **Private Groups Over Multi-Hop:** Group invites, member updates, renames, and messages are encrypted pairwise per group member — non-member relay phones forward the packets blindly without seeing the group name, membership, or messages.
 - **Chunk Sizing Engineered for E2EE:** Raw file chunks are capped at `1536` bytes so Base64 + JSON + AES-GCM + `EncryptedEnvelope` sits at ~3135 bytes — comfortably inside the 4020-byte BLE packet limit.
 - **Zero-Key Safety:** If a recipient's public key hasn't synced yet, private messages wait securely in the outbox while requesting the peer's profile instead of leaking plaintext.
 
@@ -118,11 +124,11 @@ JSS-Bitchat/
 │       ├── core/protocol/                # 76-byte binary MeshPacket codec & typed MeshAppPayloads
 │       ├── core/security/                # ECDH P-256 + SHA-256 KDF + AES-256-GCM (JSON & raw binary)
 │       ├── core/voice/                   # IMA ADPCM codec, binary E2EE voice frames, AudioRecord/Track
-│       ├── data/local/db/                # Room SQLite offline database (zero dummy data)
-│       ├── data/repository/              # BitChatRepository (messaging, files, notes, sync, calling)
-│       ├── service/                      # MeshForegroundService + MeshSessionController
-│       └── ui/                           # Jetpack Compose UI (Messages, Bulletin, Notes, Files, Mesh, Call)
-│   └── app/src/test/                     # JVM unit + multi-hop simulated network + E2EE + voice tests
+│       ├── data/local/db/                # Room SQLite offline database (v4 with group members, zero dummy data)
+│       ├── data/repository/              # BitChatRepository (messaging, E2EE groups, chunk recovery, sync, calling)
+│       ├── service/                      # MeshForegroundService, MeshSessionController & BitChatNotificationHelper
+│       └── ui/                           # Jetpack Compose UI (Messages, Groups, Bulletin, Notes, Files, Mesh, Call)
+│   └── app/src/test/                     # 113 JVM unit + multi-hop simulated network + E2EE + voice tests
 ├── server.js / app.js / index.html       # Optional Web + PostgreSQL/PGlite companion campus server
 └── database/ & db/                       # Relational schema, repository, and embedded Postgres support
 ```
